@@ -1,5 +1,7 @@
 # Local development and tests: everything in requirements.txt plus test tools.
 -r requirements.txt
+# The Preview Service's own packages, so one environment runs every test
+-r preview_service/requirements.txt
 
 # Testing
 pytest==9.1.1
@@ -23,3 +25,5 @@ mypy==2.4.1
 # HTTP client used by FastAPI's TestClient
 httpx==0.28.1
 httpcore==1.0.9
+# Fake websites for httpx in tests (no real network): the Preview Service's tests
+respx==0.23.1

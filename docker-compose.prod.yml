@@ -99,6 +99,12 @@ services:
         condition: service_healthy
     restart: "no" # a finished job must not be restarted
 
+  # URL Preview Service: its own image (healthcheck built in). No "ports": only
+  # the other containers can call it, inside the Docker network.
+  preview:
+    build: ./preview_service
+    restart: unless-stopped
+
   redis:
     image: redis:8-alpine
     # Cache AND job queue. Cap the memory; when full, evict only keys that have a

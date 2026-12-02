@@ -180,6 +180,27 @@ services:
       app:
         condition: service_healthy
 
+  # URL Preview Service (Module 9): its own image, built from its own folder only.
+  # Fetches public web pages; it has no database and no access to our secrets.
+  preview:
+    build: ./preview_service
+    command: uvicorn preview_service.main:app --host 0.0.0.0 --port 8001 --reload
+    ports:
+      - "127.0.0.1:8001:8001" # this computer only, for trying it out (Swagger: /docs)
+    environment:
+      WATCHFILES_FORCE_POLLING: "true"
+    volumes:
+      - ./preview_service:/srv/preview_service # your code, live inside the container
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=4)"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
   redis:
     image: redis:8-alpine
     ports:
