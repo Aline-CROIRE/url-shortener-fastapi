@@ -307,6 +307,23 @@ class Settings(BaseSettings):
             )
         return self
 
+    @model_validator(mode="after")
+    def check_production_shares_rate_limits(self) -> "Settings":
+        """Refuse per-worker rate-limit counters in production.
+
+        In memory, every Gunicorn worker counts alone: with 2 workers "5 logins per
+        minute" is really 10. Production must count in Redis, shared by all workers.
+
+        Raises:
+            ValueError: If ENVIRONMENT=production and the counters would be in memory.
+        """
+        if self.environment == "production" and self.rate_limit_storage == "memory://":
+            raise ValueError(
+                "In production the rate limits must be shared by every worker: set "
+                "REDIS_URL (or RATE_LIMIT_STORAGE_URI=redis://...), not memory://"
+            )
+        return self
+
     @property
     def sync_database_url(self) -> str:
         """Return DATABASE_URL with the synchronous psycopg driver (for the Celery worker)."""

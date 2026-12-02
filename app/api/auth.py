@@ -11,12 +11,13 @@ from typing import Annotated
 
 from fastapi import Depends, Request, Security
 from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.dependencies import SettingsDep
 from app.core.exceptions import InvalidTokenError, NotAuthenticatedError
 from app.core.security import TokenType, decode_token_claims, is_revoked
-from app.models import User
+from app.models import RevokedAccessToken, User
 
 # Reads "Authorization: Bearer <token>" and shows the "Authorize" button in Swagger,
 # which logs in through tokenUrl. auto_error=False: a missing token raises OUR
@@ -53,15 +54,24 @@ async def get_current_user(
         NotAuthenticatedError: No token was sent.
         InvalidTokenError: The token is bad, expired or a refresh token, its
             user was deleted or switched off, or it was revoked (issued before
-            the user's tokens_valid_after).
+            the user's tokens_valid_after, or ended by a logout: the denylist).
     """
     if not token:
         raise NotAuthenticatedError()
     claims = decode_token_claims(token, TokenType.ACCESS, settings)
+    # ONE query: the user AND "is this token on the denylist?" (no extra round trip)
+    logged_out = exists().where(RevokedAccessToken.jti == claims.jti)
     async with session_factory() as session:
-        user = await session.get(User, claims.user_id)
-    # The user row is loaded anyway: checking a revocation here costs no extra query
-    if user is None or not user.is_active or is_revoked(claims.issued_at, user.tokens_valid_after):
+        row = (
+            await session.execute(select(User, logged_out).where(User.id == claims.user_id))
+        ).first()
+    user, on_denylist = row if row is not None else (None, False)
+    if (
+        user is None
+        or on_denylist
+        or not user.is_active
+        or is_revoked(claims.issued_at, user.tokens_valid_after)
+    ):
         raise InvalidTokenError()
     request.state.user_id = user.id  # for the security log (who got a 403)
     return user

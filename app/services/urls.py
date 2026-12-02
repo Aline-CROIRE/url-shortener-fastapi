@@ -340,7 +340,9 @@ class URLService:
             ForbiddenError: If it is someone else's and the caller is not an Admin.
         """
         async with self._session.begin():
-            found = await self._urls.get_visible(short_code)
+            # FOR UPDATE: a second delete of the same URL waits here, then reads the
+            # row again, finds it deleted and answers 404 (not a second 204)
+            found = await self._urls.get_visible(short_code, for_update=True)
             url = self._check_access(found, short_code, actor_id, is_admin)
             url.deleted_at = func.now()
         await self._cache.invalidate(short_code)  # after the commit (see update)
