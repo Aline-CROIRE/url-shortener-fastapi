@@ -31,6 +31,9 @@ services:
       # Behind a reverse proxy: its IP, so Gunicorn trusts X-Forwarded-For from it
       # (and ONLY from it) and the rate limits count real client addresses
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      # URL previews (no depends_on: the shortener works while preview is down)
+      PREVIEW_MODE: ${PREVIEW_MODE:-sync}
+      PREVIEW_SERVICE_URL: http://preview:8001
     depends_on:
       migrate:
         condition: service_completed_successfully # never start on an outdated schema

@@ -32,6 +32,10 @@ services:
       DATABASE_REPLICA_URL: ${DATABASE_REPLICA_URL:-}
       # Windows/macOS do not send file-change events into containers; poll instead
       WATCHFILES_FORCE_POLLING: "true"
+      # New URLs get a preview from the Preview Service (at most 3 s, then "failed").
+      # No depends_on: the shortener must start and work even when preview is down.
+      PREVIEW_MODE: ${PREVIEW_MODE:-sync}
+      PREVIEW_SERVICE_URL: http://preview:8001 # "preview" = the service name below
     volumes:
       - ./app:/app/app # your code, live inside the container
     depends_on:
@@ -184,7 +188,8 @@ services:
   # Fetches public web pages; it has no database and no access to our secrets.
   preview:
     build: ./preview_service
-    command: uvicorn preview_service.main:app --host 0.0.0.0 --port 8001 --reload
+    # --no-access-log: our own middleware logs each request as JSON, with its request id
+    command: uvicorn preview_service.main:app --host 0.0.0.0 --port 8001 --reload --no-access-log
     ports:
       - "127.0.0.1:8001:8001" # this computer only, for trying it out (Swagger: /docs)
     environment:
