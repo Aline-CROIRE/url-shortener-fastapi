@@ -126,6 +126,9 @@ class Settings(BaseSettings):
     login_rate_limit: str = "5/minute"
     # New accounts allowed per client: each costs a slow hash and could be spam
     register_rate_limit: str = "10/hour"
+    # Refreshes (and, apart, logouts) allowed per client. A real app refreshes about
+    # once every ACCESS_TOKEN_MINUTES, so this only stops floods (OWASP API4)
+    refresh_rate_limit: str = "30/minute"
     # Short URLs one USER may create: stops mass creation of spam or phishing links
     create_url_rate_limit: str = "30/minute"
     # FAILED logins allowed per account (email), from any address: stops a botnet
@@ -162,6 +165,7 @@ class Settings(BaseSettings):
     @field_validator(
         "login_rate_limit",
         "register_rate_limit",
+        "refresh_rate_limit",
         "create_url_rate_limit",
         "login_account_rate_limit",
     )

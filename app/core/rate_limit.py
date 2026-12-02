@@ -72,6 +72,11 @@ def login_rate_limit() -> str:
     return get_settings().login_rate_limit
 
 
+def refresh_rate_limit() -> str:
+    """Return the configured limit on refreshes and on logouts (each its own counter)."""
+    return get_settings().refresh_rate_limit
+
+
 def register_rate_limit() -> str:
     """Return the configured register limit (slowapi calls this when it checks)."""
     return get_settings().register_rate_limit

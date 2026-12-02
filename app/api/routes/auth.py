@@ -18,7 +18,12 @@ from app.api.responses import (
 from app.core.client import client_ip
 from app.core.exceptions import InvalidCredentialsError
 from app.core.logging import mask_email
-from app.core.rate_limit import limiter, login_rate_limit, register_rate_limit
+from app.core.rate_limit import (
+    limiter,
+    login_rate_limit,
+    refresh_rate_limit,
+    register_rate_limit,
+)
 from app.schemas.auth import RefreshIn, RegisterAccepted, TokenPair, UserRegister
 from app.schemas.user import UserRead
 
@@ -105,11 +110,19 @@ async def login(
     summary="Get new tokens",
     description=(
         "Send a refresh token, get a new access + refresh token pair. An access "
-        "token is refused here, and a refresh token is refused everywhere else."
+        "token is refused here, and a refresh token is refused everywhere else. "
+        "Limited per client (REFRESH_RATE_LIMIT, 30/minute)."
     ),
-    responses={**UNAUTHORIZED, **VALIDATION_ERROR, **INTERNAL_ERROR},
+    responses={**UNAUTHORIZED, **TOO_MANY_REQUESTS, **VALIDATION_ERROR, **INTERNAL_ERROR},
 )
-async def refresh(payload: RefreshIn, service: AuthServiceDep, response: Response) -> TokenPair:
+# Checked BEFORE the token is read: a flood of fake tokens costs almost nothing
+@limiter.shared_limit(refresh_rate_limit, scope="refresh")
+async def refresh(
+    request: Request,  # slowapi reads the client IP from it
+    payload: RefreshIn,
+    service: AuthServiceDep,
+    response: Response,
+) -> TokenPair:
     """Swap a refresh token for a new token pair."""
     tokens = await service.refresh(payload.refresh_token.get_secret_value())
     no_store(response)
@@ -127,11 +140,15 @@ async def refresh(payload: RefreshIn, service: AuthServiceDep, response: Respons
         "(Authorization: Bearer ...): it is revoked at once, instead of working "
         "until it expires. The access token is optional, so logging out also works "
         "after it has expired; a bad, expired or someone else's access token is "
-        "ignored. Other devices stay logged in. Calling it again is fine (204)."
+        "ignored. Other devices stay logged in. Calling it again is fine (204). "
+        "Limited per client (REFRESH_RATE_LIMIT), on its own counter."
     ),
-    responses={**UNAUTHORIZED, **VALIDATION_ERROR, **INTERNAL_ERROR},
+    responses={**UNAUTHORIZED, **TOO_MANY_REQUESTS, **VALIDATION_ERROR, **INTERNAL_ERROR},
 )
+# Its OWN counter (scope): a refresh flood can never stop a user from logging out
+@limiter.shared_limit(refresh_rate_limit, scope="logout")
 async def logout(
+    request: Request,  # slowapi reads the client IP from it
     payload: RefreshIn,
     service: AuthServiceDep,
     response: Response,
