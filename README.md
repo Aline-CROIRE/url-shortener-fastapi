@@ -105,6 +105,8 @@ Settings are read from environment variables (or `.env`); see [.env.example](.en
 | `THREAD_POOL_SIZE` | `40` | Threads per web worker for blocking calls (`.delay()`, metrics files). Password hashing has its own pool of 4 |
 | `CELERY_CONCURRENCY` | `2` | Celery worker processes (counted in the connection math) |
 | `BASE_URL` / `OWN_HOSTS` | `http://localhost:8000` / empty | This shortener's own host names: short links may not point to them |
+| `CORS_ALLOWED_ORIGINS` | empty | Web pages allowed to call the API from a browser, e.g. `http://localhost:5173,https://app.example.com`. Empty = none. See the [frontend CORS guide](docs/frontend-cors-guide.md) |
+| `CORS_ALLOW_CREDENTIALS` | `false` | Cookies on cross-site calls (not needed: tokens go in the `Authorization` header). Refused together with `*` |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Behind a reverse proxy: the proxy's IP, so the real client IP is used |
 
 `docker compose up` sets a development-only `JWT_SECRET_KEY`; `docker-compose.prod.yml`
