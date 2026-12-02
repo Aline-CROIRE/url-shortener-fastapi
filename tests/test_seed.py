@@ -120,7 +120,12 @@ def test_reset_removes_only_seeded_data(run_db: RunDb) -> None:
 
 
 def test_refuses_to_run_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
-    production = Settings(environment="production")
+    # A valid production setup: rate limits in Redis (memory is refused there)
+    production = Settings(
+        environment="production",
+        redis_url="redis://cache:6379/0",
+        rate_limit_storage_uri="redis://cache:6379/0",
+    )
     monkeypatch.setattr(seed_module, "get_settings", lambda: production)
 
     with pytest.raises(SystemExit, match="production"):
