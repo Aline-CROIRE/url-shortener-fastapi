@@ -88,6 +88,7 @@ Settings are read from environment variables (or `.env`); see [.env.example](.en
 | `LOGIN_RATE_LIMIT` | `5/minute` | Login attempts per client IP |
 | `LOGIN_ACCOUNT_RATE_LIMIT` | `10/hour` | Failed logins per account (email), from any IP |
 | `REGISTER_RATE_LIMIT` | `10/hour` | Registrations per client IP |
+| `REFRESH_RATE_LIMIT` | `30/minute` | Token refreshes per client IP, and logouts per client IP (each its own counter) |
 | `CREATE_URL_RATE_LIMIT` | `30/minute` | New short URLs per user |
 | `RATE_LIMIT_STORAGE_URI` | empty | Where rate-limit counters live. Empty = `REDIS_URL` if set, else in memory |
 | `REDIS_URL` | empty | Redis **DB 0**: the redirect cache and the rate limits. Empty = no cache |
@@ -299,8 +300,8 @@ erDiagram
 |---|---|---|---|
 | `POST` | `/api/v1/auth/register/` | Create an account | Anyone (10/hour per IP) |
 | `POST` | `/api/v1/auth/login/` | Log in, get an access + refresh token | Anyone (5/minute per IP) |
-| `POST` | `/api/v1/auth/refresh/` | Swap a refresh token for a new pair | Anyone with a refresh token |
-| `POST` | `/api/v1/auth/logout/` | End this device's session (its refresh token in the body; its access token, if sent, is revoked at once) | Anyone with a refresh token |
+| `POST` | `/api/v1/auth/refresh/` | Swap a refresh token for a new pair | Anyone with a refresh token (30/minute per IP) |
+| `POST` | `/api/v1/auth/logout/` | End this device's session (its refresh token in the body; its access token, if sent, is revoked at once) | Anyone with a refresh token (30/minute per IP) |
 | `POST` | `/api/v1/auth/logout-all/` | End every session of the account at once | Logged in |
 | `GET` | `/api/v1/auth/me/` | The logged-in user | Logged in |
 | `POST` | `/api/v1/urls/` | Create a short URL | Logged in (30/minute per user) |
