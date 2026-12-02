@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime
 
-from app.models import URL, Click, Tag, User, UserTier
+from app.models import URL, Click, RevokedAccessToken, Tag, User, UserTier
 
 
 def test_user_repr() -> None:
@@ -26,3 +26,11 @@ def test_click_repr() -> None:
 
 def test_tag_repr() -> None:
     assert repr(Tag(id=5, name="Ads")) == "<Tag id=5 name='Ads'>"
+
+
+def test_revoked_access_token_repr_shows_no_token_id() -> None:
+    moment = datetime(2026, 12, 2, 17, 0, tzinfo=UTC)
+    row = RevokedAccessToken(jti="secret-id", user_id=4, expires_at=moment)
+
+    assert repr(row) == "<RevokedAccessToken user_id=4 expires_at=2026-12-02 17:00:00+00:00>"
+    assert "secret-id" not in repr(row)  # ids stay out of logs

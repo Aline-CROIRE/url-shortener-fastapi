@@ -6,9 +6,8 @@ POST /auth/logout/      body {"refresh_token": ...}   204
     when the 15-minute access token has already expired. The token is marked
     USED (not deleted), so a thief who kept a copy is still caught by reuse
     detection when they try it later. Calling it again is fine (204 again).
-    The access token of that device is not stored anywhere, so it cannot be
-    deleted: it simply runs out (at most ACCESS_TOKEN_MINUTES); the client
-    forgets it.
+    If the device also sends its access token (Bearer), that token is revoked
+    at once through a denylist: see test_access_token_denylist.py.
 
 POST /auth/logout-all/  Bearer access token              204
     Ends EVERY session: all refresh tokens are revoked and tokens_valid_after

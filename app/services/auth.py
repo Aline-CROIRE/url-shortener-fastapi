@@ -20,6 +20,7 @@ from app.core.exceptions import (
 from app.core.logging import mask_email
 from app.core.security import (
     DUMMY_HASH,
+    TokenClaims,
     TokenType,
     create_access_token,
     decode_token_claims,
@@ -30,7 +31,11 @@ from app.core.security import (
 )
 from app.db.errors import unique_violation_constraint
 from app.models import User
-from app.repositories import RefreshTokenRepository, UserRepository
+from app.repositories import (
+    RefreshTokenRepository,
+    RevokedAccessTokenRepository,
+    UserRepository,
+)
 from app.schemas.auth import EMAIL_MAX_LENGTH, PASSWORD_MAX_LENGTH, TokenPair, UserRegister
 from app.schemas.user import USERNAME_MIN_LENGTH
 from app.services.password_work import run_password_work
@@ -85,12 +90,14 @@ class AuthService:
         users: UserRepository,
         settings: Settings,
         refresh_tokens: RefreshTokenRepository | None = None,
+        revoked_access_tokens: RevokedAccessTokenRepository | None = None,
     ) -> None:
         """Keep the session, the repositories and the settings (token lifetimes, key)."""
         self._session = session
         self._users = users
         self._settings = settings
         self._refresh_tokens = refresh_tokens or RefreshTokenRepository(session)
+        self._revoked_access_tokens = revoked_access_tokens or RevokedAccessTokenRepository(session)
 
     async def register(self, data: UserRegister) -> User | None:
         """Create a new account; only the password's hash is stored.
@@ -187,10 +194,10 @@ class AuthService:
             raise InvalidCredentialsError()
 
         account_limit.clear_failures(email)  # the real user is in: forget the typos
-        async with self._session.begin():
+        async with self._session.begin():  # ONE transaction: all of it is saved, or none
             await self._users.record_login(user_id)
             await self._refresh_tokens.delete_expired(user_id)  # housekeeping
-        return await self.issue_tokens(user_id)
+            return await self._new_pair(user_id)
 
     async def refresh(self, refresh_token: str) -> TokenPair:
         """Swap a refresh token for a new pair. Each refresh token works ONCE.
@@ -201,12 +208,18 @@ class AuthService:
         refresh token of that user is revoked; both must log in again.
         The user is read again: a deleted or switched-off user gets nothing.
 
+        ONE transaction: "old token used" and "new pair stored" are saved together.
+        A replay of the same token waits on the old token's row lock until then, so
+        its revocation also covers the new pair (with two transactions, a pair made
+        in the gap between them would survive: the thief would stay logged in).
+
         Raises:
             InvalidTokenError: Bad, expired, unknown, already used or access-type
                 token, or the user is gone or switched off (401).
         """
         claims = decode_token_claims(refresh_token, TokenType.REFRESH, self._settings)
         reused = False
+        pair: TokenPair | None = None
         async with self._session.begin():
             first_use = await self._refresh_tokens.use(claims.jti, claims.user_id)
             if not first_use and await self._refresh_tokens.was_used(claims.jti, claims.user_id):
@@ -221,34 +234,58 @@ class AuthService:
                 and user.is_active
                 and not is_revoked(claims.issued_at, user.tokens_valid_after)
             )
+            if allowed:
+                pair = await self._new_pair(claims.user_id)  # same transaction
         # Raise only AFTER the block: raising inside it would roll the revocation back
         if reused:
             security_logger.warning(
                 "Refresh token reuse for user_id=%s: all tokens revoked",
                 claims.user_id,
             )
-        if not allowed:
+        if pair is None:
             raise InvalidTokenError()
-        return await self.issue_tokens(claims.user_id)
+        return pair
 
-    async def logout(self, refresh_token: str) -> None:
-        """End ONE session: the session of this refresh token.
+    async def logout(self, refresh_token: str, access_token: str | None = None) -> None:
+        """End ONE session: this refresh token, and this device's access token.
 
-        The token is marked USED, not deleted, so a copy that comes back later (a
-        thief) is still caught by reuse detection in refresh(). Ending a session
-        that is already ended (logged out, rotated, expired row, unknown jti)
-        changes nothing and is not an error: the goal "this token no longer works"
-        is already true. The device's access token is not stored anywhere, so it
-        just runs out (ACCESS_TOKEN_MINUTES) and the client forgets it.
+        The refresh token is marked USED, not deleted, so a copy that comes back
+        later (a thief) is still caught by reuse detection in refresh(). Ending a
+        session that is already ended (logged out, rotated, expired row, unknown
+        jti) changes nothing and is not an error: the goal "this token no longer
+        works" is already true.
+
+        The access token (optional) goes on the denylist, so it stops working at
+        once instead of up to ACCESS_TOKEN_MINUTES later. Both are saved in ONE
+        transaction: the logout happens completely, or not at all.
 
         Raises:
             InvalidTokenError: The token is not a valid refresh token of ours (bad
                 signature, expired, access-type, garbage) (401).
         """
         claims = decode_token_claims(refresh_token, TokenType.REFRESH, self._settings)
+        access = self._own_access_token(access_token, claims.user_id)
         async with self._session.begin():
             # The same atomic UPDATE as refresh(): only an unused token of THIS user
             await self._refresh_tokens.use(claims.jti, claims.user_id)
+            if access is not None:
+                await self._revoked_access_tokens.add(access.jti, access.user_id, access.expires_at)
+            await self._revoked_access_tokens.delete_expired()  # housekeeping
+
+    def _own_access_token(self, access_token: str | None, user_id: int) -> TokenClaims | None:
+        """Return the claims of the caller's access token if it should be revoked.
+
+        None (nothing to revoke) when no token was sent, when it is bad, expired
+        or not an access token (it cannot be used anyway), and when it belongs to
+        ANOTHER user: a logout never ends someone else's session.
+        """
+        if not access_token:
+            return None
+        try:
+            access = decode_token_claims(access_token, TokenType.ACCESS, self._settings)
+        except InvalidTokenError:
+            return None
+        return access if access.user_id == user_id else None
 
     async def logout_everywhere(self, user_id: int) -> None:
         """End EVERY session of the user: on all devices, at once.
@@ -263,10 +300,20 @@ class AuthService:
         security_logger.info("Logged out everywhere: user_id=%s", user_id)
 
     async def issue_tokens(self, user_id: int) -> TokenPair:
-        """Create a fresh access + refresh token pair, and store the refresh token's id."""
-        refresh = issue_refresh_token(user_id, self._settings)
+        """Create a fresh access + refresh token pair in its own transaction."""
         async with self._session.begin():
-            await self._refresh_tokens.add(refresh.jti, user_id, refresh.expires_at)
+            return await self._new_pair(user_id)
+
+    async def _new_pair(self, user_id: int) -> TokenPair:
+        """Make a new token pair and store the refresh token's id.
+
+        Runs INSIDE the caller's transaction (never opens its own), so the new
+        pair is saved together with the caller's other steps, or not at all.
+        Both tokens are signed before the commit: a revocation that waited for
+        this transaction has a later time, so it also refuses them.
+        """
+        refresh = issue_refresh_token(user_id, self._settings)
+        await self._refresh_tokens.add(refresh.jti, user_id, refresh.expires_at)
         return TokenPair(
             access_token=create_access_token(user_id, self._settings),
             refresh_token=refresh.token,

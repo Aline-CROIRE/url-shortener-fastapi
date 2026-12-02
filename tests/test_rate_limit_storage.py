@@ -79,6 +79,39 @@ def test_an_unknown_storage_stops_the_app_at_startup(uri: str) -> None:
         settings(rate_limit_storage_uri=uri)
 
 
+# ---------- production: never per-worker counters ----------
+# Module 7 review: with memory counters each Gunicorn worker counts alone, so
+# "5 logins per minute" became 10 with 2 workers. Production must share one count.
+
+
+def test_production_without_redis_refuses_to_start() -> None:
+    with pytest.raises(ValidationError, match="RATE_LIMIT_STORAGE_URI"):
+        settings(environment="production", redis_url="", rate_limit_storage_uri="")
+
+
+def test_production_with_memory_counters_refuses_to_start() -> None:
+    with pytest.raises(ValidationError, match="RATE_LIMIT_STORAGE_URI"):
+        settings(
+            environment="production",
+            redis_url="redis://cache:6379/0",
+            rate_limit_storage_uri="memory://",
+        )
+
+
+def test_production_with_redis_starts() -> None:
+    chosen = settings(
+        environment="production", redis_url="redis://cache:6379/0", rate_limit_storage_uri=""
+    )
+
+    assert chosen.rate_limit_storage == "redis://cache:6379/0"
+
+
+def test_development_may_still_count_in_memory() -> None:
+    chosen = settings(environment="development", redis_url="", rate_limit_storage_uri="")
+
+    assert chosen.rate_limit_storage == "memory://"
+
+
 def test_the_test_suite_counts_in_memory() -> None:
     # The suite must never touch (or reset) the developer's real Redis counters
     from app.core.rate_limit import limiter

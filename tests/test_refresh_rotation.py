@@ -32,11 +32,17 @@ from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings
 from app.core.exceptions import InvalidTokenError
-from app.core.security import create_refresh_token
+from app.core.security import (
+    TokenType,
+    create_refresh_token,
+    decode_token_claims,
+    is_revoked,
+)
 from app.models import RefreshToken, User
 from app.repositories import RefreshTokenRepository, UserRepository
 from app.schemas.auth import TokenPair
 from app.services.auth import AuthService
+from tests.concurrency import count_lock_waiters
 
 AUTH = "/api/v1/auth"
 EMAIL = "aline@example.com"
@@ -248,3 +254,87 @@ async def test_two_refreshes_of_one_token_at_once_never_both_succeed(
     # "Mark as used" is ONE atomic UPDATE ... WHERE used_at IS NULL: only one wins
     assert sum(isinstance(r, TokenPair) for r in results) == 1
     assert sum(isinstance(r, InvalidTokenError) for r in results) == 1
+
+
+# ---------- a replay in the middle of a refresh must still log the thief out ----------
+#
+# The refresh must be ONE transaction: "mark the old token used" and "store the new
+# pair" are saved together. With two transactions there is a gap between them:
+#
+#   thief:  refresh R1 -> tx 1 saves "R1 used" ............ tx 2 stores R2, signs A2
+#   user:                    refresh R1 -> reuse! revoke everything issued until now
+#
+# A2 is signed AFTER the revocation, so it is not revoked: the thief stays logged in.
+# In one transaction, the user's request waits on R1's row lock until the thief's
+# new pair is saved, so the revocation covers the new pair too.
+
+
+async def wait_until_done_or_blocked(engine: AsyncEngine, racing: asyncio.Task[Any]) -> None:
+    """Return when the racing request has finished OR is waiting for a row lock."""
+    for _ in range(500):
+        if racing.done() or await count_lock_waiters(engine):
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the replay neither finished nor waited")
+
+
+@pytest.mark.anyio
+async def test_a_replay_during_a_refresh_logs_the_thief_out_too(
+    engine: AsyncEngine, test_settings: Settings
+) -> None:
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    def service(session: AsyncSession) -> AuthService:
+        return AuthService(
+            session=session,
+            users=UserRepository(session),
+            settings=test_settings,
+            refresh_tokens=RefreshTokenRepository(session),
+        )
+
+    async with sessions() as session, session.begin():
+        user = User(
+            email="race@rotation.example.com", username="race-rotation", hashed_password="!"
+        )
+        session.add(user)
+    async with sessions() as session:
+        stolen = await service(session).issue_tokens(user.id)
+
+    # The thief's refresh stops just before it stores its NEW refresh token
+    reached_store, may_store = asyncio.Event(), asyncio.Event()
+
+    async def thief_refresh() -> TokenPair:
+        async with sessions() as session:
+            thief = service(session)
+            store = thief._refresh_tokens.add
+
+            async def paused_store(*args: Any) -> None:
+                reached_store.set()
+                await may_store.wait()
+                await store(*args)
+
+            thief._refresh_tokens.add = paused_store  # type: ignore[method-assign]
+            return await thief.refresh(stolen.refresh_token)
+
+    async def user_replay() -> TokenPair | Exception:
+        async with sessions() as session:
+            try:
+                return await service(session).refresh(stolen.refresh_token)
+            except InvalidTokenError as exc:
+                return exc
+
+    thief_task = asyncio.create_task(thief_refresh())
+    await asyncio.wait_for(reached_store.wait(), timeout=10)
+    replay_task = asyncio.create_task(user_replay())
+    await wait_until_done_or_blocked(engine, replay_task)
+    may_store.set()
+    thief_pair = await thief_task
+    assert isinstance(await replay_task, InvalidTokenError)  # the replay is refused
+
+    # The reuse was detected, so NONE of the thief's new tokens may work
+    async with sessions() as session:
+        with pytest.raises(InvalidTokenError):
+            await service(session).refresh(thief_pair.refresh_token)
+        revoked_at = await session.scalar(select(User.tokens_valid_after).where(User.id == user.id))
+    access = decode_token_claims(thief_pair.access_token, TokenType.ACCESS, test_settings)
+    assert is_revoked(access.issued_at, revoked_at), "the thief's access token still works"
