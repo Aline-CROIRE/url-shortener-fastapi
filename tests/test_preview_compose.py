@@ -31,6 +31,15 @@ def test_production_preview_is_not_published() -> None:
     assert "ports" not in compose("docker-compose.prod.yml")["services"]["preview"]
 
 
+@pytest.mark.parametrize("name", ["docker-compose.yml", "docker-compose.prod.yml"])
+def test_the_app_uses_preview_but_does_not_wait_for_it(name: str) -> None:
+    app = compose(name)["services"]["app"]
+
+    assert app["environment"]["PREVIEW_SERVICE_URL"] == "http://preview:8001"
+    # No depends_on: preview down must never stop the shortener from starting
+    assert "preview" not in app.get("depends_on", {})
+
+
 def test_preview_image_has_a_healthcheck_and_runs_as_non_root() -> None:
     dockerfile = (ROOT / "preview_service" / "Dockerfile").read_text(encoding="utf-8")
 
