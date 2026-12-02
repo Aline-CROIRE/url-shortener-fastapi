@@ -1,16 +1,18 @@
-"""Middleware: request logging with a request ID, a body size limit, and security headers."""
+"""Middleware: request logging with a request ID, a body size limit, security headers, CORS."""
 
 import logging
 import re
 import time
 import uuid
 
-from fastapi import Request, Response
+from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.config import Settings
 from app.core.logging import bind_request_context, clean_for_log
 from app.core.metrics import (
     HTTP_DURATION,
@@ -210,3 +212,32 @@ class SecurityHeadersMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
+
+
+# CORS: what a browser page from an allowed origin may send and read.
+# Only the methods and headers our API really uses (a short list = less to abuse).
+CORS_METHODS = ["GET", "POST", "PUT", "DELETE"]
+CORS_REQUEST_HEADERS = ["Authorization", "Content-Type", REQUEST_ID_HEADER]
+# Our own response headers that JavaScript may read (all others stay hidden)
+CORS_EXPOSED_HEADERS = [REQUEST_ID_HEADER, "Retry-After"]
+# How long (seconds) a browser may reuse a preflight answer before asking again
+CORS_MAX_AGE = 600
+
+
+def add_cors(app: FastAPI, settings: Settings) -> None:
+    """Add CORS headers for CORS_ALLOWED_ORIGINS; with no origins, add nothing.
+
+    Without CORS headers a browser refuses to hand our responses to JavaScript
+    from another site. Non-browser clients (curl, other services) never check CORS.
+    """
+    if not settings.cors_allowed_origins:
+        return
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_allowed_origins,
+        allow_credentials=settings.cors_allow_credentials,
+        allow_methods=CORS_METHODS,
+        allow_headers=CORS_REQUEST_HEADERS,
+        expose_headers=CORS_EXPOSED_HEADERS,
+        max_age=CORS_MAX_AGE,
+    )

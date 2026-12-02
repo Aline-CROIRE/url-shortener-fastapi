@@ -42,6 +42,30 @@ def normalize_host(host: str) -> str:
         return host
 
 
+def normalize_origin(origin: str) -> str:
+    """Return a CORS origin the way browsers send it: "scheme://host[:port]", lowercase.
+
+    "*" (every site) is kept as it is.
+
+    Raises:
+        ValueError: If it is not an http(s) origin (no scheme, or a path/query in it).
+    """
+    origin = origin.strip().rstrip("/").lower()
+    if origin == "*":
+        return origin
+    parts = urlsplit(origin)
+    is_origin = (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and not (parts.path or parts.query or parts.fragment or parts.username)
+    )
+    if not is_origin:
+        raise ValueError(
+            f"CORS_ALLOWED_ORIGINS entries must look like https://app.example.com: {origin!r}"
+        )
+    return origin
+
+
 class Settings(BaseSettings):
     """All app settings; each field can be set by an environment variable of the same name."""
 
@@ -72,6 +96,13 @@ class Settings(BaseSettings):
     # comma-separated list in the environment: OWN_HOSTS=sho.rt,www.sho.rt
     # NoDecode: read the text as it is (not as JSON); split_own_hosts splits it.
     own_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # CORS: the web pages (origins) whose JavaScript may call this API from a browser,
+    # e.g. CORS_ALLOWED_ORIGINS=http://localhost:5173,https://app.example.com
+    # Empty (default) = no CORS headers at all: browsers block every other site.
+    cors_allowed_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Let browsers send cookies with cross-site calls. Off: our tokens travel in the
+    # Authorization header, which needs no credentials mode. Never together with "*".
+    cors_allow_credentials: bool = False
     # PostgreSQL address: postgresql+asyncpg://<user>:<password>@<host>:<port>/<database>
     database_url: str = "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/url_shortener"
     # Optional read-only replica for GET endpoints. Empty = reads use the primary
@@ -159,6 +190,15 @@ class Settings(BaseSettings):
             return value  # pydantic reports the wrong type
         return [normalize_host(str(host)) for host in hosts if str(host).strip(" .")]
 
+    @field_validator("cors_allowed_origins", mode="before")
+    @classmethod
+    def split_cors_origins(cls, value: Any) -> Any:
+        """Accept "a, b" (the environment) as well as a list; check and normalise each origin."""
+        origins = value.split(",") if isinstance(value, str) else value
+        if not isinstance(origins, list):
+            return value  # pydantic reports the wrong type
+        return [normalize_origin(str(origin)) for origin in origins if str(origin).strip(" /")]
+
     @field_validator(
         "login_rate_limit",
         "register_rate_limit",
@@ -227,6 +267,20 @@ class Settings(BaseSettings):
             raise ValueError(
                 "REDIS_URL and CELERY_BROKER_URL must use a different Redis DB "
                 "(e.g. .../0 for the cache, .../1 for the broker)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_cors_star_without_credentials(self) -> "Settings":
+        """Refuse "every site" together with credentials.
+
+        Raises:
+            ValueError: If CORS_ALLOWED_ORIGINS has "*" and CORS_ALLOW_CREDENTIALS is on.
+        """
+        if self.cors_allow_credentials and "*" in self.cors_allowed_origins:
+            raise ValueError(
+                'CORS_ALLOWED_ORIGINS="*" cannot be used with credentials: any website '
+                "could then call the API as the logged-in user. List the origins instead."
             )
         return self
 

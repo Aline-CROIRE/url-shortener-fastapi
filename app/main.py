@@ -20,6 +20,7 @@ from app.core.middleware import (
     MetricsMiddleware,
     RequestLoggingMiddleware,
     SecurityHeadersMiddleware,
+    add_cors,
 )
 from app.core.rate_limit import limiter, rate_limit_exceeded_handler
 from app.core.tracing import instrument_api, instrument_engines, setup_tracing
@@ -117,6 +118,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Added first = innermost: a 413 for a too-large body is still logged and gets
     # the security headers from the two middlewares around it
     app.add_middleware(BodySizeLimitMiddleware)
+    # CORS right outside it: the 413 (and every other error) carries the CORS headers,
+    # and preflights still get a request ID, a log line and the security headers
+    add_cors(app, settings)
     app.add_middleware(RequestLoggingMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     # Added last = outermost: counts and times every request, 413s and crashes included
