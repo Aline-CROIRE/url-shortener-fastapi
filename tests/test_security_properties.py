@@ -418,6 +418,7 @@ def test_conditions(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
         "login_rate_limit",
         "register_rate_limit",
+        "refresh_rate_limit",
         "create_url_rate_limit",
         "login_account_rate_limit",
     ):
