@@ -89,11 +89,12 @@ class IssuedToken:
 
 @dataclass(frozen=True)
 class TokenClaims:
-    """What a checked token says: whose it is, its id, and when it was issued."""
+    """What a checked token says: whose it is, its id, and when it was issued and expires."""
 
     user_id: int
     jti: str
     issued_at: datetime
+    expires_at: datetime
 
 
 def is_revoked(issued_at: datetime, tokens_valid_after: datetime | None) -> bool:
@@ -187,7 +188,8 @@ def decode_token_claims(token: str, expected_type: TokenType, settings: Settings
         raise InvalidTokenError()
     # PyJWT has already checked that iat is a number: a Unix time, maybe with fractions
     issued_at = datetime.fromtimestamp(float(payload["iat"]), tz=UTC)
-    return TokenClaims(user_id=user_id, jti=jti, issued_at=issued_at)
+    expires_at = datetime.fromtimestamp(float(payload["exp"]), tz=UTC)
+    return TokenClaims(user_id=user_id, jti=jti, issued_at=issued_at, expires_at=expires_at)
 
 
 def decode_token(token: str, expected_type: TokenType, settings: Settings) -> int:

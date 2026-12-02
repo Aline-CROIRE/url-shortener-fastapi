@@ -3,10 +3,10 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, Request, Response, status
+from fastapi import APIRouter, Body, Depends, Request, Response, Security, status
 from fastapi.security import OAuth2PasswordRequestForm
 
-from app.api.auth import CurrentUser
+from app.api.auth import CurrentUser, oauth2_scheme
 from app.api.dependencies import AuthServiceDep
 from app.api.responses import (
     CONFLICT,
@@ -123,16 +123,22 @@ async def refresh(payload: RefreshIn, service: AuthServiceDep, response: Respons
     summary="Log out (this device)",
     description=(
         "Send the refresh token of this device: its session ends, and it can no "
-        "longer get new tokens. No access token is needed, so logging out also "
-        "works after the access token has expired. The access token is not stored "
-        "on the server: forget it on the client (it runs out within "
-        "ACCESS_TOKEN_MINUTES). Calling it again is fine (204)."
+        "longer get new tokens. Also send this device's access token "
+        "(Authorization: Bearer ...): it is revoked at once, instead of working "
+        "until it expires. The access token is optional, so logging out also works "
+        "after it has expired; a bad, expired or someone else's access token is "
+        "ignored. Other devices stay logged in. Calling it again is fine (204)."
     ),
     responses={**UNAUTHORIZED, **VALIDATION_ERROR, **INTERNAL_ERROR},
 )
-async def logout(payload: RefreshIn, service: AuthServiceDep, response: Response) -> None:
-    """End the session of one refresh token."""
-    await service.logout(payload.refresh_token.get_secret_value())
+async def logout(
+    payload: RefreshIn,
+    service: AuthServiceDep,
+    response: Response,
+    access_token: Annotated[str | None, Security(oauth2_scheme)],
+) -> None:
+    """End the session of one refresh token, and revoke this device's access token."""
+    await service.logout(payload.refresh_token.get_secret_value(), access_token)
     no_store(response)
 
 
