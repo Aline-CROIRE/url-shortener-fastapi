@@ -1,0 +1,25 @@
+# Architecture Decision Records (ADRs)
+
+An ADR is a short page that records **one** important design decision: the
+situation, the options we compared, what we chose, and what it costs us.
+ADRs are never rewritten. If a decision changes, a new ADR replaces the old one
+and the old one's status becomes "Superseded by ADR-XXXX".
+
+| ADR | Decision | Status |
+|---|---|---|
+| [0001](0001-monolith-vs-microservices.md) | Modular monolith with a few satellite services | Accepted |
+| [0002](0002-preview-metadata-fields-not-unique.md) | Preview fields are nullable and not unique | Waiting for instructor |
+
+## Template
+
+```markdown
+# ADR NNNN: <decision in a few words>
+
+- **Status:** Proposed | Accepted | Superseded by ADR-XXXX
+- **Date:** YYYY-MM-DD
+
+## Context      <- the problem and the facts
+## Options      <- what we could do
+## Decision     <- what we chose and why
+## Consequences <- what gets better, what it costs, when to revisit
+```
