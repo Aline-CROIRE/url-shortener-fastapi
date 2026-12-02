@@ -1,6 +1,7 @@
 """The URL model: a short link owned by a user."""
 
 from datetime import datetime
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
@@ -29,6 +30,18 @@ if TYPE_CHECKING:  # only for type checkers: avoids a circular import at runtime
 SHORT_CODE_MAX_LENGTH = 10
 
 
+class PreviewStatus(StrEnum):
+    """Where the link's preview (title, description, favicon) stands.
+
+    NULL in the column = never asked (links made before Module 9, or PREVIEW_MODE=off).
+    """
+
+    PENDING = "pending"  # asked for, not done yet (async mode, Phase 9)
+    OK = "ok"  # the Preview Service answered; the fields hold what the page says
+    FAILED = "failed"  # the Preview Service or the website failed; fields stay empty
+    SKIPPED = "skipped"  # not even tried (a circuit breaker is open, Phase 6)
+
+
 class URL(TimestampMixin, Base):
     """The urls table: a short link owned by a user."""
 
@@ -39,6 +52,11 @@ class URL(TimestampMixin, Base):
         CheckConstraint(
             "custom_alias IS NULL OR custom_alias = short_code",
             name="custom_alias_matches_short_code",
+        ),
+        # A typo in the code can never store a status nobody understands
+        CheckConstraint(
+            "preview_status IN ('pending', 'ok', 'failed', 'skipped')",
+            name="preview_status_valid",
         ),
         Index("ix_urls_created_at", "created_at"),  # fast "newest first" lists
         # The URL list: "this owner's URLs, newest first, after this bookmark".
@@ -57,10 +75,15 @@ class URL(TimestampMixin, Base):
     # Soft delete: the row stays (its short code is never reused, its clicks are kept)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
-    # Filled by the URL preview service in Module 9
+    # Filled by the URL Preview Service (Module 9); nullable and NOT unique: two links
+    # to one site share a favicon (docs/adr/0002-preview-metadata-fields-not-unique.md)
     title: Mapped[str | None] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text)
     favicon: Mapped[str | None] = mapped_column(Text)
+    # A PreviewStatus value; NULL = never asked
+    preview_status: Mapped[str | None] = mapped_column(String(20))
+    # When the Preview Service read the page (NULL until a preview succeeded)
+    preview_fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     click_count: Mapped[int] = mapped_column(default=0, server_default="0")
 
