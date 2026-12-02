@@ -16,7 +16,7 @@ from pydantic import (
     model_validator,
 )
 
-from app.models.url import SHORT_CODE_MAX_LENGTH
+from app.models.url import SHORT_CODE_MAX_LENGTH, PreviewStatus
 from app.schemas.base import ORMModel, SafeText, VisibleText
 from app.schemas.tag import TagName, TagRead
 from app.schemas.user import OwnerRead
@@ -173,6 +173,13 @@ class URLRead(ORMModel):
     title: str | None
     description: str | None
     favicon: str | None
+    preview_status: PreviewStatus | None = Field(
+        description=(
+            "ok = filled from the page; failed = the page or the Preview Service did not "
+            "answer; pending = not done yet; skipped = not tried; null = never asked"
+        )
+    )
+    preview_fetched_at: datetime | None = Field(description="When the page was read")
     click_count: int
     created_at: datetime
     updated_at: datetime

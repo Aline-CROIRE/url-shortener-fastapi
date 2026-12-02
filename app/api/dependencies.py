@@ -6,6 +6,7 @@ from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cache import RedirectCache
+from app.clients.preview_client import PreviewClient
 from app.core.config import Settings
 from app.db.database import get_db, get_read_db
 from app.repositories import (
@@ -51,6 +52,15 @@ def get_click_tracker(request: Request) -> ClickTracker:
 
 
 ClickTrackerDep = Annotated[ClickTracker, Depends(get_click_tracker)]
+
+
+def get_preview_client(request: Request) -> PreviewClient | None:
+    """Return the Preview Service client made at startup; None when PREVIEW_MODE=off."""
+    client: PreviewClient | None = request.app.state.preview_client
+    return client
+
+
+PreviewClientDep = Annotated[PreviewClient | None, Depends(get_preview_client)]
 
 
 # ---------- WRITE side: repositories on the primary (one per request, same session) ----------
@@ -114,6 +124,7 @@ def get_url_service(
     tags: TagRepoDep,
     cache: RedirectCacheDep,
     settings: SettingsDep,
+    previews: PreviewClientDep,
 ) -> URLService:
     """Build the URL service for create, update and delete (write side)."""
     # WRITE side: create / update / delete. own_hosts lets it refuse links to itself.
@@ -124,6 +135,7 @@ def get_url_service(
         tags=tags,
         cache=cache,
         own_hosts=settings.own_host_names,
+        previews=previews,
     )
 
 

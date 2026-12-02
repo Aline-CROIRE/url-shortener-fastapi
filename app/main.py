@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import anyio
+import httpx
 from fastapi import FastAPI
 from redis.asyncio import Redis
 from slowapi.errors import RateLimitExceeded
@@ -12,6 +13,7 @@ from slowapi.errors import RateLimitExceeded
 from app.api.router import router
 from app.api.routes import health, metrics, redirect
 from app.cache import NullRedirectCache, RedirectCache, RedisRedirectCache
+from app.clients.preview_client import HttpPreviewClient
 from app.core.config import Settings, get_settings
 from app.core.error_handlers import register_exception_handlers
 from app.core.logging import setup_logging
@@ -86,10 +88,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.redirect_cache = cache
         # Clicks go to the Celery queue; a worker saves them (write-behind)
         app.state.click_tracker = CeleryClickTracker(track_click_task)
+        # URL previews (Module 9): ONE httpx client for the app's whole life, so its
+        # connections to the Preview Service are reused. None when PREVIEW_MODE=off.
+        preview_http: httpx.AsyncClient | None = None
+        app.state.preview_client = None
+        if settings.preview_mode == "sync":
+            # trust_env=False: an internal call must never go through an HTTP proxy
+            preview_http = httpx.AsyncClient(
+                timeout=settings.preview_timeout_seconds, trust_env=False
+            )
+            app.state.preview_client = HttpPreviewClient(
+                preview_http, settings.preview_service_url, settings.preview_timeout_seconds
+            )
 
         yield  # the app handles requests here
 
         # Shutdown: runs once, when the server stops
+        if preview_http is not None:
+            await preview_http.aclose()
         if tracer_provider is not None:
             tracer_provider.shutdown()  # send the spans still waiting in the batch
         if redis_client is not None:

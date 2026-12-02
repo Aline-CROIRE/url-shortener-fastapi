@@ -123,6 +123,15 @@ class Settings(BaseSettings):
     # MaxMind GeoLite2-City file for click locations (used by the Celery worker).
     # Empty = no lookup: clicks are saved with an "Unknown" country and city.
     geoip_database_path: str = ""
+    # ---------- URL Preview Service (Module 9) ----------
+    # "off": no previews. "sync": POST /api/v1/urls/ asks the Preview Service before
+    # answering (at most preview_timeout_seconds). "async" comes in Phase 9.
+    preview_mode: Literal["off", "sync"] = "off"
+    # Where the Preview Service listens, e.g. http://preview:8001 (needed for "sync")
+    preview_service_url: str = ""
+    # The most a user waits for a preview while creating a URL; then the URL is
+    # created anyway with preview_status = "failed"
+    preview_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
     # ---------- production sizing (see app/core/capacity.py for the math) ----------
     # Gunicorn worker processes. Empty = 2 x CPU cores + 1. The standard name
     # (Uvicorn and most hosting platforms read WEB_CONCURRENCY too).
@@ -281,6 +290,20 @@ class Settings(BaseSettings):
             raise ValueError(
                 'CORS_ALLOWED_ORIGINS="*" cannot be used with credentials: any website '
                 "could then call the API as the logged-in user. List the origins instead."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_preview_service_url(self) -> "Settings":
+        """Refuse a preview mode that has nowhere to send its requests.
+
+        Raises:
+            ValueError: If PREVIEW_MODE is not "off" and PREVIEW_SERVICE_URL is empty.
+        """
+        if self.preview_mode != "off" and not self.preview_service_url:
+            raise ValueError(
+                f"PREVIEW_MODE={self.preview_mode} needs PREVIEW_SERVICE_URL "
+                "(e.g. http://preview:8001)"
             )
         return self
 

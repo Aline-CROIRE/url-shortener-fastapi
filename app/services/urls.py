@@ -1,13 +1,15 @@
 """The URL service: create, list, read, update and delete short URLs, with ownership checks."""
 
+import logging
 from typing import Any
 from urllib.parse import urlsplit
 
 from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cache import NullRedirectCache, RedirectCache
+from app.clients.preview_client import PreviewClient
 from app.core.config import normalize_host
 from app.core.exceptions import (
     AliasTakenError,
@@ -38,6 +40,10 @@ ALIAS_NEEDS_PREMIUM = (
 )
 # The two unique constraints a new short code can clash with
 SHORT_CODE_CONSTRAINTS = {"ix_urls_short_code", "uq_urls_custom_alias"}
+# The columns a preview writes (read back after the UPDATE)
+PREVIEW_COLUMNS = ["title", "description", "favicon", "preview_status", "preview_fetched_at"]
+
+logger = logging.getLogger(__name__)
 
 
 class URLService:
@@ -55,6 +61,7 @@ class URLService:
         tags: TagRepository,
         cache: RedirectCache | None = None,
         own_hosts: frozenset[str] = frozenset(),
+        previews: PreviewClient | None = None,
     ) -> None:
         """Keep the session, repositories and cache (no cache -> a cache that stores nothing)."""
         # own_hosts: every host name of this shortener (BASE_URL's host + OWN_HOSTS,
@@ -65,6 +72,8 @@ class URLService:
         self._tags = tags
         self._cache = cache or NullRedirectCache()
         self._own_hosts = own_hosts
+        # None = PREVIEW_MODE=off: new URLs get no preview (preview_status stays NULL)
+        self._previews = previews
 
     def _refuse_own_links(self, original_url: str) -> None:
         """Refuse an original URL that points back to this shortener.
@@ -163,14 +172,51 @@ class URLService:
                         tags=await self._tags.get_or_create_many(data.tags),
                     )
                     await self._urls.add(url)  # INSERT url + url_tags rows
-                return url  # the block ended normally: COMMITTED
             except IntegrityError as exc:  # the block already ROLLED BACK
                 if unique_violation_constraint(exc) not in SHORT_CODE_CONSTRAINTS:
                     raise
                 if data.custom_alias:
                     raise AliasTakenError(data.custom_alias) from exc
-                # A random code clashed (very rare): try again with a new one
+                continue  # a random code clashed (very rare): try again with a new one
+            # The block ended normally: COMMITTED. Only now, with the row lock and the
+            # transaction released, do we wait on the network for the preview.
+            await self._attach_preview(url)
+            return url
         raise ShortCodeGenerationError()
+
+    async def _attach_preview(self, url: URL) -> None:
+        """Ask the Preview Service for the page's preview and store it (PREVIEW_MODE=sync).
+
+        Runs AFTER the URL is committed, so:
+        - no row lock or transaction stays open while we wait on the network
+          (up to PREVIEW_TIMEOUT_SECONDS);
+        - a refused request (alias taken, Free limit) never costs a preview call;
+        - whatever happens here, the URL already exists. Failures are stored as
+          preview_status = "failed", never answered with a 500.
+        """
+        if self._previews is None:
+            return
+        outcome = await self._previews.fetch(url.original_url)  # never raises
+        statement = URLRepository.save_preview_statement(
+            url.id,
+            status=outcome.status,
+            title=outcome.title,
+            description=outcome.description,
+            favicon=outcome.favicon,
+            fetched_at=outcome.fetched_at,
+        )
+        async with self._session.begin():
+            try:
+                # SAVEPOINT: if the UPDATE fails, only IT is undone. A full rollback
+                # would expire every loaded object, including the url we return.
+                async with self._session.begin_nested():
+                    await self._session.execute(statement)
+            except SQLAlchemyError:
+                # The URL is saved and works; only its preview is missing. Log, don't fail.
+                logger.exception("Could not save the preview of URL %s", url.id)
+                return
+        # The UPDATE ran in SQL; read the new values back into the object we return
+        await self._session.refresh(url, attribute_names=PREVIEW_COLUMNS)
 
     async def list_page(
         self,
