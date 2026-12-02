@@ -106,6 +106,9 @@ Settings are read from environment variables (or `.env`); see [.env.example](.en
 | `CELERY_CONCURRENCY` | `2` | Celery worker processes (counted in the connection math) |
 | `BASE_URL` / `OWN_HOSTS` | `http://localhost:8000` / empty | This shortener's own host names: short links may not point to them |
 | `CORS_ALLOWED_ORIGINS` | empty | Web pages allowed to call the API from a browser, e.g. `http://localhost:5173,https://app.example.com`. Empty = none. See the [frontend CORS guide](docs/frontend-cors-guide.md) |
+| `PREVIEW_MODE` | `off` (Compose: `sync`) | `sync`: creating a URL asks the Preview Service for its title, description and favicon. `off`: no previews |
+| `PREVIEW_SERVICE_URL` | empty (Compose: `http://preview:8001`) | Where the Preview Service listens; required when `PREVIEW_MODE` is not `off` |
+| `PREVIEW_TIMEOUT_SECONDS` | `3.0` | The longest a user waits for a preview; after that the URL is created with `preview_status: failed` |
 | `CORS_ALLOW_CREDENTIALS` | `false` | Cookies on cross-site calls (not needed: tokens go in the `Authorization` header). Refused together with `*` |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Behind a reverse proxy: the proxy's IP, so the real client IP is used |
 
@@ -136,6 +139,7 @@ flowchart LR
     web(["Public websites"])
 
     client -->|HTTP| app
+    app -->|"POST /api/v1/preview<br/>on create, 3 s budget, X-Request-ID"| preview
     client -.->|"try it: 127.0.0.1:8001/docs (dev only)"| preview
     preview -->|"GET page (SSRF-checked)"| web
     app -->|step 1: look up short code| cache
@@ -160,6 +164,10 @@ flowchart LR
   has no secrets. Every address is checked against SSRF (only public IPs, re-checked after each
   redirect, connection pinned to the checked IP), with a 1 MiB / 10 s limit per page.
   See [ADR 0001](docs/adr/0001-monolith-vs-microservices.md) and [ADR 0003](docs/adr/0003-preview-service-layout-and-shared-code.md).
+  The app calls it right after a new URL is saved (`PREVIEW_MODE=sync`) and stores the result with
+  `preview_status` (`ok` / `failed`). A slow or stopped Preview Service never fails the request:
+  the URL is created anyway (`201`, `preview_status: failed`). The app does not wait for it at
+  startup either (no `depends_on`).
 - **Observability (optional):** Prometheus scrapes `/metrics`; the app and the worker send
   trace spans to Jaeger when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Logs are JSON on stdout.
 - **One Redis server, two DB numbers:** DB 0 caches redirects and holds the rate-limit

@@ -181,3 +181,73 @@ over HTTPS with IP pinning; `http://redis:6379/`, `http://169.254.169.254/` and
 5. Why one shared `httpx.AsyncClient` created in the lifespan, not one per request?
 6. Why BeautifulSoup and not a regular expression?
 7. Which error codes should be retried later, and which never? Why?
+
+## Phase 4: The shortener calls the Preview Service (R1, R2, R11 sync side)
+
+**Goal.** When a user creates a short URL, fill its title, description and favicon
+from the Preview Service, and never fail the request because of it.
+
+**Story.** The shortener is a shop clerk who registers your parcel (the URL) and
+hands you the receipt. Since Module 9, before handing it over, the clerk phones the
+"preview office" to ask what is inside. The clerk waits at most 3 seconds. If nobody
+answers, the receipt says "preview: failed", but you still get your receipt. The
+clerk also writes the parcel number (X-Request-ID) on the phone note, so both
+offices' notebooks (logs) can be matched later.
+
+**What changed**
+
+| File | Change |
+|---|---|
+| `app/models/url.py` | `PreviewStatus` (pending / ok / failed / skipped); columns `preview_status` (NULL = never asked) and `preview_fetched_at`; a CHECK constraint |
+| `alembic/versions/..._add_preview_status_...py` | Adds the two columns + the CHECK (written by hand: autogenerate does not see CHECKs). Nullable, no default: old rows untouched |
+| `app/clients/preview_client.py` | `PreviewClient` (a Protocol = the interface), `HttpPreviewClient` (httpx), `PreviewOutcome`. Never raises: every problem becomes `failed`. Sends `X-Request-ID`. Cuts values to our column sizes, keeps only http(s) favicons |
+| `app/core/config.py` | `PREVIEW_MODE` (off / sync), `PREVIEW_SERVICE_URL` (required unless off), `PREVIEW_TIMEOUT_SECONDS` (3 s) |
+| `app/main.py` | One shared `httpx.AsyncClient` for the Preview Service, made in the lifespan, closed at shutdown |
+| `app/api/dependencies.py` | `get_preview_client` -> injected into `URLService` with `Depends` |
+| `app/services/urls.py` | `_attach_preview()`: AFTER the URL's transaction committed, ask for the preview, store it in a second short transaction |
+| `app/repositories/url.py` | `save_preview_statement()`: `COALESCE(title, :new)` never overwrites the owner's own value; `updated_at` unchanged |
+| `app/schemas/url.py` | `URLRead` shows `preview_status` and `preview_fetched_at` |
+| `preview_service/request_log.py` | The Preview Service keeps the caller's `X-Request-ID`, logs every request as JSON with it, logs failures with the host only |
+| `requirements.txt` | `httpx` is now a runtime dependency of the shortener |
+| Compose files, `.env.example`, `README.md` | `PREVIEW_MODE=sync`, `PREVIEW_SERVICE_URL=http://preview:8001`; deliberately no `depends_on: preview` |
+
+**Why create first, preview second (two transactions)?**
+
+| If we fetched the preview INSIDE the create transaction... | What we do instead |
+|---|---|
+| The user's row lock and a DB connection are held up to 3 s while we wait on the network: other requests queue up, the pool runs dry | Commit first, then call the network with nothing locked |
+| A refused request (alias taken, Free limit) would still cost a preview call | Only created URLs are previewed |
+| A preview problem could roll back the URL | The URL exists whatever happens; only `preview_status` says how it went |
+
+**A bug the tests caught (and the fix).** If saving the preview failed, the rollback
+EXPIRED every object in the session, including the new URL. Reading `url.id` then
+tried to reload it from the database inside a log call, giving a `500` for a URL that
+was already saved. Fix: the preview's UPDATE runs inside a SAVEPOINT
+(`session.begin_nested()`): a failure undoes only that UPDATE, the loaded URL stays usable.
+
+**Proved for real (Docker)**
+
+- Preview up: python.org's title and favicon stored, `preview_status: ok`, `updated_at == created_at`.
+- `X-Request-ID: demo-trace-001` appears in the app's AND the Preview Service's log lines.
+- Preview stopped: `201` after about 3.1 s, `preview_status: failed`. A user waited 3 s for
+  nothing: Phase 6's circuit breaker will make that answer instant.
+
+**Tradeoffs**
+
+| Choice | Gain | Cost |
+|---|---|---|
+| Sync mode (wait for the preview) | The answer already has the title | Creating a URL can take up to 3 s longer (Phase 9's async mode fixes this) |
+| Failure = a value (`PreviewOutcome.failed()`), not an exception | The URL service stays simple, can't forget a try/except | Details of the failure are only in the logs |
+| Interface (`PreviewClient`) + `Depends` | Tests use fakes; Phase 7 can change how the service is found | One more small class |
+| `COALESCE` | An owner's own title always wins | The page's newer title never replaces an older one |
+
+**Questions for the learning session**
+
+1. What is the difference between `preview_status = NULL` and `"failed"`?
+2. Why is the preview fetched AFTER the URL's transaction committed?
+3. Why does the client return a `failed` outcome instead of raising an exception?
+4. Why does the app have no `depends_on: preview` in Docker Compose?
+5. How does `X-Request-ID` let you follow one request through two services?
+6. Why do we cut and check the Preview Service's data even though it is "our" service?
+7. What does `COALESCE(title, :new)` protect?
+8. Why does a failed preview UPDATE run inside a SAVEPOINT instead of rolling back everything?
