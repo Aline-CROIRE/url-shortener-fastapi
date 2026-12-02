@@ -9,6 +9,7 @@ and the old one's status becomes "Superseded by ADR-XXXX".
 |---|---|---|
 | [0001](0001-monolith-vs-microservices.md) | Modular monolith with a few satellite services | Accepted |
 | [0002](0002-preview-metadata-fields-not-unique.md) | Preview fields are nullable and not unique | Waiting for instructor |
+| [0003](0003-preview-service-layout-and-shared-code.md) | `preview_service/` is its own package; services share contracts, not code | Accepted |
 
 ## Template
 

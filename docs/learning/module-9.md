@@ -104,3 +104,80 @@ path. FastAPI tries routes in order, so it must come after `/health`, `/docs`, `
 3. Why is `"*"` with credentials refused?
 4. Why must the redirect router be included last?
 5. Why does CORS sit outside the body-size middleware?
+
+## Phase 3: The Preview Service + SSRF protection (R1, R2)
+
+**Goal.** A separate FastAPI app that visits a public web page and returns its
+title, description and favicon, and that can never be used to reach our own systems.
+
+**Story.** The Preview Service is a messenger we send to strangers' houses to copy
+the name on their door. A trickster can hand the messenger the address of OUR
+safe ("127.0.0.1", "redis:6379", "169.254.169.254"). So before every trip the
+messenger checks the address in the phone book (DNS), refuses any private address,
+then drives to the exact address it checked (IP pinning). If the house says "we
+moved, go to X", the messenger checks X again before going (redirects). It only
+reads the first page of the letter (1 MiB), leaves after 10 seconds, and accepts only
+letters (HTML), not parcels (images, PDFs).
+
+**What changed**
+
+| File | Change |
+|---|---|
+| `preview_service/main.py` | App factory; ONE shared `httpx.AsyncClient` made in the lifespan (timeouts, no redirects, no proxy, no keep-alive, bot User-Agent, `Accept-Encoding: identity`); JSON errors in our usual shape |
+| `preview_service/config.py` | `PREVIEW_*` settings: timeouts (3 s connect, 5 s read, 10 s total), 1 MiB, 3 redirects |
+| `preview_service/api/preview.py` | `POST /api/v1/preview` (+ slash alias) |
+| `preview_service/api/health.py` | `GET /health` |
+| `preview_service/schemas.py` | `PreviewRequest` (`HttpUrl`: http/https only), `PreviewResponse`, error models |
+| `preview_service/services/url_safety.py` | SSRF guard: scheme, no credentials, DNS, EVERY address must be public, IPv4 hidden in IPv6 caught, `SafeTarget` (pinned URL, Host header, SNI name) |
+| `preview_service/services/fetcher.py` | Manual redirects (each checked), status and content-type checks, streamed read up to the limit, total deadline |
+| `preview_service/services/parser.py` | BeautifulSoup: og:title → `<title>`; meta description → og:description; icon → apple-touch-icon → `/favicon.ico`; `<base href>`; absolute URLs; caps |
+| `preview_service/services/errors.py` | One exception class per failure, each with a code and an HTTP status |
+| `preview_service/Dockerfile`, `.dockerignore`, `requirements.txt` | Own image (non-root, healthcheck), own dependencies |
+| `docker-compose.yml` / `.prod.yml` | `preview` service (dev: port 8001 on this computer only; prod: no port) |
+| `pyproject.toml`, `requirements-dev.txt`, `ci.yml` | Tests, coverage, mypy and the vulnerability audit include the new service; `respx` for fake websites |
+| `docs/adr/0003-...` | Why `preview_service/` is its own package, and why services share contracts, not code |
+| `preview_service/tests/` (113 tests), `tests/test_preview_compose.py` | Parser fallbacks, SSRF blocks, redirects, size and time limits, API answers, compose rules |
+
+**Error answers (they matter for Phase 5's retries)**
+
+| Code | HTTP | Retry? |
+|---|---|---|
+| `blocked_url`, `unresolvable_host`, `not_html`, `too_many_redirects`, `target_status` (4xx) | 422 | No: same answer every time |
+| `target_status` (5xx), `target_unreachable` | 502 | Maybe: the site may recover |
+| `target_timeout` | 504 | Maybe |
+
+**SSRF defences, one line each**
+
+1. Only `http`/`https` (no `file://`, `gopher://`, `ftp://`).
+2. No `user:password@` in the URL.
+3. Resolve the name; **every** address must be public (`ipaddress.is_global`, not multicast).
+4. IPv4 hidden in IPv6 (`::ffff:127.0.0.1`, NAT64, 6to4) is unpacked and checked.
+5. **IP pinning:** connect to the checked IP, send the real name in `Host` and TLS SNI,
+   so a second DNS answer (DNS rebinding) cannot change where we go.
+6. Redirects followed by hand, each new address checked again; at most 3.
+7. Limits: 3 s connect, 5 s per read, 10 s in total, 1 MiB, HTML only.
+8. No proxy variables, no kept-alive connections, uncompressed answers only.
+
+**Proved for real (Docker, live internet)**: python.org and github.com previews work
+over HTTPS with IP pinning; `http://redis:6379/`, `http://169.254.169.254/` and
+`http://2130706433/` (127.0.0.1 written as one number) are blocked.
+
+**Tradeoffs**
+
+| Choice | Gain | Cost |
+|---|---|---|
+| Separate service | Risky network code far from the database and secrets | One more container, a network hop |
+| IP pinning | Stops DNS rebinding | More code than `client.get(url)`; we follow redirects ourselves |
+| No keep-alive | Each fetch starts clean | A new TCP/TLS handshake per page (fine: each page is a new site) |
+| Read only 1 MiB | Memory stays small | A page whose `<head>` is after 1 MiB gets no title (very rare) |
+| `html.parser` (built into Python) | No C library to install | Slower than `lxml` (irrelevant for one page) |
+
+**Questions for the learning session**
+
+1. What is SSRF? Give two internal addresses an attacker would try, and why.
+2. Why check the address again after every redirect?
+3. What is DNS rebinding, and how does IP pinning stop it?
+4. Why do we send the real name in the `Host` header and in TLS SNI?
+5. Why one shared `httpx.AsyncClient` created in the lifespan, not one per request?
+6. Why BeautifulSoup and not a regular expression?
+7. Which error codes should be retried later, and which never? Why?

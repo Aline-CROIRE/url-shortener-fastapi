@@ -131,9 +131,13 @@ flowchart LR
         replica[("db-replica<br/>read-only, optional")]
         prometheus["prometheus<br/>(profile monitoring)"]
         jaeger["jaeger<br/>(profile tracing)"]
+        preview["preview (Module 9)<br/>FastAPI on port 8001<br/>reads title, description, favicon"]
     end
+    web(["Public websites"])
 
     client -->|HTTP| app
+    client -.->|"try it: 127.0.0.1:8001/docs (dev only)"| preview
+    preview -->|"GET page (SSRF-checked)"| web
     app -->|step 1: look up short code| cache
     app -->|step 2, on a miss: SELECT| db
     app -->|step 3: track_click_task.delay| broker
@@ -151,6 +155,11 @@ flowchart LR
 ```
 
 - **migrate** runs the database migrations first; the app and the worker start only after it succeeded.
+- **preview** ([preview_service/](preview_service/)) is a separate FastAPI app: `POST /api/v1/preview`
+  with `{"url": "..."}` returns the page's title, description and favicon. It owns no data and
+  has no secrets. Every address is checked against SSRF (only public IPs, re-checked after each
+  redirect, connection pinned to the checked IP), with a 1 MiB / 10 s limit per page.
+  See [ADR 0001](docs/adr/0001-monolith-vs-microservices.md) and [ADR 0003](docs/adr/0003-preview-service-layout-and-shared-code.md).
 - **Observability (optional):** Prometheus scrapes `/metrics`; the app and the worker send
   trace spans to Jaeger when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Logs are JSON on stdout.
 - **One Redis server, two DB numbers:** DB 0 caches redirects and holds the rate-limit
