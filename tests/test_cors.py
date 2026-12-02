@@ -80,6 +80,11 @@ def test_star_together_with_credentials_is_refused() -> None:
         )
 
 
+def test_origins_of_the_wrong_type_are_refused() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, jwt_secret_key="x" * 32, cors_allowed_origins=5)
+
+
 def test_star_without_credentials_is_accepted() -> None:
     settings = Settings(_env_file=None, jwt_secret_key="x" * 32, cors_allowed_origins="*")
     assert settings.cors_allowed_origins == ["*"]
