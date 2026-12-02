@@ -39,4 +39,5 @@ EXPOSE 8001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=4)"]
 
-CMD ["uvicorn", "preview_service.main:app", "--host", "0.0.0.0", "--port", "8001"]
+# --no-access-log: our middleware already logs each request as JSON, with its request id
+CMD ["uvicorn", "preview_service.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log"]

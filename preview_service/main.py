@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 
 from preview_service.api import health, preview
 from preview_service.config import PreviewSettings, get_settings
+from preview_service.request_log import RequestIdMiddleware, setup_logging
 from preview_service.services.errors import PreviewError
 from preview_service.services.fetcher import PageFetcher
 from preview_service.services.url_safety import Resolver, UrlGuard, system_resolver
@@ -59,6 +60,7 @@ def create_app(
         resolver: How host names become IPs; tests pass a fake one (no network).
     """
     settings = settings or get_settings()
+    setup_logging()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -75,6 +77,8 @@ def create_app(
         summary="Fetch a web page's title, description and favicon.",
         lifespan=lifespan,
     )
+
+    app.add_middleware(RequestIdMiddleware)
 
     @app.exception_handler(PreviewError)
     async def preview_error_handler(request: Request, error: PreviewError) -> JSONResponse:
