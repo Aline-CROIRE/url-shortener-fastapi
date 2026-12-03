@@ -33,6 +33,10 @@ services:
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
       # URL previews (no depends_on: the shortener works while preview is down)
       PREVIEW_MODE: ${PREVIEW_MODE:-sync}
+      # Healthy instances from Consul; the fixed address is only the fallback
+      PREVIEW_DISCOVERY: consul
+      CONSUL_URL: http://consul:8500
+      CONSUL_TOKEN: ${CONSUL_TOKEN:-}
       PREVIEW_SERVICE_URL: http://preview:8001
     depends_on:
       migrate:
@@ -106,6 +110,24 @@ services:
   # the other containers can call it, inside the Docker network.
   preview:
     build: ./preview_service
+    environment:
+      PREVIEW_CONSUL_URL: http://consul:8500
+      PREVIEW_CONSUL_TOKEN: ${CONSUL_TOKEN:-}
+    restart: unless-stopped
+
+  # Service discovery. One server node that keeps its data on a volume (dev mode
+  # forgets everything). No "ports": only containers on this network can reach it.
+  # For a real cluster: 3 or 5 servers, ACLs on (CONSUL_TOKEN), TLS between nodes.
+  consul:
+    image: hashicorp/consul:1.22
+    command: agent -server -bootstrap-expect=1 -client=0.0.0.0 -data-dir=/consul/data
+    healthcheck:
+      test: ["CMD", "consul", "members"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    volumes:
+      - consul-data:/consul/data
     restart: unless-stopped
 
   redis:
@@ -139,3 +161,4 @@ services:
 
 volumes:
   postgres-data:
+  consul-data:
