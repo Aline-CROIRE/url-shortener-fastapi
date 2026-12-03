@@ -109,7 +109,10 @@ Settings are read from environment variables (or `.env`); see [.env.example](.en
 | `CORS_ALLOWED_ORIGINS` | empty | Web pages allowed to call the API from a browser, e.g. `http://localhost:5173,https://app.example.com`. Empty = none. See the [frontend CORS guide](docs/frontend-cors-guide.md) |
 | `PREVIEW_MODE` | `off` (Compose: `sync`) | `sync`: creating a URL asks the Preview Service for its title, description and favicon. `off`: no previews |
 | `PREVIEW_SERVICE_URL` | empty (Compose: `http://preview:8001`) | Where the Preview Service listens; required when `PREVIEW_MODE` is not `off` |
-| `PREVIEW_TIMEOUT_SECONDS` | `3.0` | The longest a user waits for a preview; after that the URL is created with `preview_status: failed` |
+| `PREVIEW_TIMEOUT_SECONDS` | `3.0` | The longest a user waits for a preview (all attempts and waits together); after that the URL is created with `preview_status: failed` |
+| `PREVIEW_RETRY_ATTEMPTS` | `3` | Tries in total (1–5; 1 = no retry). Only temporary failures are retried: 502/503/504, refused or dropped connection. See [ADR 0004](docs/adr/0004-retry-preview-calls-with-tenacity.md) |
+| `PREVIEW_RETRY_BASE_SECONDS` | `0.1` | Ceiling of the first wait; it doubles each retry. The real wait is random between 0 and the ceiling (jitter) |
+| `PREVIEW_RETRY_MAX_SECONDS` | `1.0` | No wait is ever longer than this. Must be at least `PREVIEW_RETRY_BASE_SECONDS` |
 | `CORS_ALLOW_CREDENTIALS` | `false` | Cookies on cross-site calls (not needed: tokens go in the `Authorization` header). Refused together with `*` |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Behind a reverse proxy: the proxy's IP, so the real client IP is used |
 

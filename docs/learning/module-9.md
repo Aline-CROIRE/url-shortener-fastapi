@@ -251,3 +251,83 @@ was already saved. Fix: the preview's UPDATE runs inside a SAVEPOINT
 6. Why do we cut and check the Preview Service's data even though it is "our" service?
 7. What does `COALESCE(title, :new)` protect?
 8. Why does a failed preview UPDATE run inside a SAVEPOINT instead of rolling back everything?
+
+## Phase 5: Retries with backoff (R11)
+
+**Goal.** A short hiccup of the Preview Service (restarting, busy) must not lose a
+preview, and retrying must never make things worse.
+
+**Story.** You phone the preview office and the line is busy. You don't redial 50
+times in one second (that jams the line for everyone). You wait a moment and try
+again, then wait a little longer. And you don't all wait exactly 1 minute: if 1000
+people hang up together and redial together, the line is jammed again. So each person
+waits a *random* time (jitter). If the office said "we don't deliver to that address"
+(a 422), calling again is pointless: the answer won't change. And you stop calling
+when the shop closes (the 3 s budget).
+
+**Decision (Aline):** tenacity, not a hand-written loop. See ADR 0004.
+
+**What changed**
+
+| File | Change |
+|---|---|
+| `app/clients/preview_client.py` | `RetryPolicy` (attempts, base, max), `is_temporary()`, `RetryableAnswerError` (a 502/503/504 answer raised so tenacity sees it), `_post()` = one attempt, `_retrying()` = the tenacity rules, `_log_retry()` |
+| `app/core/config.py` | `PREVIEW_RETRY_ATTEMPTS` (3, 1–5), `PREVIEW_RETRY_BASE_SECONDS` (0.1), `PREVIEW_RETRY_MAX_SECONDS` (1.0); base > max refused at startup |
+| `app/main.py` | `RetryPolicy.from_settings(settings)` passed to the client |
+| `requirements.txt` | `tenacity==9.2.1` |
+| `docs/adr/0004-...` | Why tenacity, what is retried, why one layer only |
+| `.env.example`, `README.md` | The three settings |
+| `tests/test_preview_retries.py` (new), `tests/test_url_preview.py` | What is and isn't retried, waits grow/capped/random, the budget, same request id, logs, settings; end-to-end hiccup → `ok` |
+
+**The rules in one table**
+
+| Failure | Retry? | Why |
+|---|---|---|
+| `502`, `504` (the website failed) / `503` (service busy) | Yes | Temporary |
+| Connection refused / dropped | Yes | The service is restarting |
+| `4xx` (e.g. `422 blocked_url`) | No | A decision: same answer every time |
+| `500` | No | A bug: same answer every time |
+| Bad JSON | No | Retrying can't fix a broken contract |
+| Timeout | No | A slow service gets slower if we send the work twice |
+
+**The tenacity code, line by line**
+
+```python
+AsyncRetrying(
+    stop=stop_after_attempt(3) | stop_before_delay(budget),  # 3 tries, or no time left
+    wait=wait_random_exponential(multiplier=0.1, max=1.0),   # random 0..0.1, 0..0.2, 0..0.4 ... max 1
+    retry=retry_if_exception(is_temporary),                  # only temporary failures
+    before_sleep=self._log_retry,                            # one log line per retry
+    sleep=self._sleep,                                       # tests pass a fake clock
+    reraise=True,                                            # the real last error, not RetryError
+)
+```
+`asyncio.timeout(budget)` still wraps everything: tenacity decides *when* to retry,
+the timeout guarantees the user never waits longer than 3 s.
+
+**Key ideas for the review**
+
+- **Exponential backoff:** each wait doubles (0.1 → 0.2 → 0.4 s), giving the service time to recover.
+- **Jitter (full jitter):** the real wait is random between 0 and that ceiling, so callers that failed together don't come back together (no thundering herd).
+- **Idempotent:** asking for a preview changes nothing, so it is safe to repeat. `POST /urls` is not: retrying it could create two links (Phase 9's `Idempotency-Key`).
+- **Retry at one layer only:** the Preview Service does not retry websites; otherwise 3 x 3 = 9 calls per user request (retry amplification).
+- **Retries don't help when the service is DOWN:** every user still waits for every attempt. That's the circuit breaker's job (Phase 6).
+
+**Tradeoffs**
+
+| Choice | Gain | Cost |
+|---|---|---|
+| tenacity | Well-tested rules in a few lines | One more dependency; must learn its API |
+| Full jitter | Spreads load best | Sometimes waits almost 0 (fine) |
+| No retry on timeout | Protects a struggling service | A one-off slow answer is not retried |
+| Retries inside the 3 s budget | User wait never grows | Fewer retries possible when attempts are slow |
+
+**Questions for the learning session**
+
+1. Which failures do we retry, which never, and why?
+2. What is exponential backoff? What problem does jitter solve on top of it?
+3. Why is it safe to retry the preview call but not `POST /api/v1/urls`?
+4. Why don't we retry a timeout?
+5. What is retry amplification, and how do we avoid it?
+6. How do the retries and the 3 s budget work together?
+7. The Preview Service is completely down. What do retries do for the user, and what will fix it?
