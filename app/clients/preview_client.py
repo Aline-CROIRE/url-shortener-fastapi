@@ -29,6 +29,7 @@ from tenacity import (
     wait_random_exponential,
 )
 
+from app.clients.discovery import ServiceLocator, StaticLocator
 from app.core.config import Settings
 from app.core.logging import request_id_var
 from app.core.middleware import REQUEST_ID_HEADER
@@ -73,6 +74,10 @@ class RetryableAnswerError(Exception):
         """Keep the answer, so the last one can still be reported."""
         super().__init__(f"Preview Service answered {response.status_code}")
         self.response = response
+
+
+class NoInstanceError(Exception):
+    """Service discovery knows no healthy Preview Service instance right now."""
 
 
 def is_temporary(error: BaseException) -> bool:
@@ -187,7 +192,7 @@ class HttpPreviewClient:
     def __init__(
         self,
         client: httpx.AsyncClient,
-        base_url: str,
+        service: str | ServiceLocator,
         timeout_seconds: float,
         retry: RetryPolicy | None = None,
         sleep: Sleep = asyncio.sleep,
@@ -196,13 +201,14 @@ class HttpPreviewClient:
 
         Args:
             client: The shared httpx client.
-            base_url: Where the Preview Service listens, e.g. http://preview:8001.
+            service: Where the Preview Service is: a fixed address such as
+                http://preview:8001, or a locator (e.g. Consul) asked on every attempt.
             timeout_seconds: The whole budget: every attempt AND every wait.
             retry: How to try again; default RetryPolicy().
             sleep: How to wait (tests pass a fake to stay instant).
         """
         self._client = client
-        self._endpoint = base_url.rstrip("/") + PREVIEW_PATH
+        self._locator = StaticLocator(service) if isinstance(service, str) else service
         self._timeout = timeout_seconds
         self._retry = retry or RetryPolicy()
         self._sleep = sleep
@@ -218,6 +224,9 @@ class HttpPreviewClient:
                 response: httpx.Response = await self._retrying()(self._post, url, headers)
         except RetryableAnswerError as error:  # still 502/503/504 after the last try
             response = error.response
+        except NoInstanceError:
+            logger.warning("No healthy Preview Service instance to call")
+            return PreviewOutcome.failed(Fault.SERVICE)
         except (TimeoutError, httpx.HTTPError) as error:
             logger.warning("Preview Service unreachable: %s", type(error).__name__)
             return PreviewOutcome.failed(fault_of_error(error))
@@ -239,8 +248,16 @@ class HttpPreviewClient:
         )
 
     async def _post(self, url: str, headers: dict[str, str]) -> httpx.Response:
-        """ONE attempt. A 502/503/504 answer is raised, so tenacity can retry it."""
-        response = await self._client.post(self._endpoint, json={"url": url}, headers=headers)
+        """ONE attempt. A 502/503/504 answer is raised, so tenacity can retry it.
+
+        The address is looked up on EVERY attempt: with several instances, a retry
+        can go to a different (healthy) one.
+        """
+        base_url = await self._locator.base_url()
+        if base_url is None:
+            raise NoInstanceError
+        endpoint = base_url.rstrip("/") + PREVIEW_PATH
+        response = await self._client.post(endpoint, json={"url": url}, headers=headers)
         if response.status_code in RETRY_STATUSES:
             raise RetryableAnswerError(response)
         return response

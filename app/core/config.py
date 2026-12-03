@@ -127,8 +127,19 @@ class Settings(BaseSettings):
     # "off": no previews. "sync": POST /api/v1/urls/ asks the Preview Service before
     # answering (at most preview_timeout_seconds). "async" comes in Phase 9.
     preview_mode: Literal["off", "sync"] = "off"
-    # Where the Preview Service listens, e.g. http://preview:8001 (needed for "sync")
+    # How the Preview Service is found: "static" = PREVIEW_SERVICE_URL; "consul" = ask
+    # Consul for healthy instances (PREVIEW_SERVICE_URL is then only the fallback)
+    preview_discovery: Literal["static", "consul"] = "static"
+    # Where the Preview Service listens, e.g. http://preview:8001
     preview_service_url: str = ""
+    # Consul (service discovery, Module 9 Phase 7), e.g. http://consul:8500
+    consul_url: str = ""
+    # Consul ACL token (production); empty = none
+    consul_token: SecretStr = SecretStr("")
+    # The name the Preview Service registers under
+    preview_consul_service: str = "preview"
+    # Seconds a list of healthy instances is reused before Consul is asked again
+    preview_discovery_cache_seconds: float = Field(default=10, gt=0, le=300)
     # The most a user waits for a preview while creating a URL; then the URL is
     # created anyway with preview_status = "failed"
     preview_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
@@ -314,9 +325,14 @@ class Settings(BaseSettings):
         """Refuse a preview mode that has nowhere to send its requests.
 
         Raises:
-            ValueError: If PREVIEW_MODE is not "off" and PREVIEW_SERVICE_URL is empty.
+            ValueError: If PREVIEW_MODE is not "off" and the chosen discovery has no
+                address: CONSUL_URL for "consul", PREVIEW_SERVICE_URL for "static".
         """
-        if self.preview_mode != "off" and not self.preview_service_url:
+        if self.preview_mode == "off":
+            return self
+        if self.preview_discovery == "consul" and not self.consul_url:
+            raise ValueError("PREVIEW_DISCOVERY=consul needs CONSUL_URL (e.g. http://consul:8500)")
+        if self.preview_discovery == "static" and not self.preview_service_url:
             raise ValueError(
                 f"PREVIEW_MODE={self.preview_mode} needs PREVIEW_SERVICE_URL "
                 "(e.g. http://preview:8001)"

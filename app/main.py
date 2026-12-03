@@ -13,6 +13,7 @@ from slowapi.errors import RateLimitExceeded
 from app.api.router import router
 from app.api.routes import health, metrics, redirect
 from app.cache import NullRedirectCache, RedirectCache, RedisRedirectCache
+from app.clients.discovery import ConsulLocator, ServiceLocator, StaticLocator
 from app.clients.preview_breaker import CircuitBreakingPreviewClient
 from app.clients.preview_client import HttpPreviewClient, RetryPolicy
 from app.core.config import Settings, get_settings
@@ -112,9 +113,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
                 trust_env=False,
             )
+            # Where is the Preview Service? Consul (healthy instances) or a fixed address
+            locator: ServiceLocator = StaticLocator(settings.preview_service_url)
+            if settings.preview_discovery == "consul":
+                locator = ConsulLocator(
+                    preview_http,
+                    settings.consul_url,
+                    settings.preview_consul_service,
+                    token=settings.consul_token.get_secret_value(),
+                    cache_seconds=settings.preview_discovery_cache_seconds,
+                    fallback_url=settings.preview_service_url,
+                )
             http_client = HttpPreviewClient(
                 preview_http,
-                settings.preview_service_url,
+                locator,
                 settings.preview_timeout_seconds,
                 retry=RetryPolicy.from_settings(settings),
             )
