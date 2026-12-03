@@ -294,12 +294,14 @@ when the shop closes (the 3 s budget).
 
 ```python
 AsyncRetrying(
-    stop=stop_after_attempt(3) | stop_before_delay(budget),  # 3 tries, or no time left
-    wait=wait_random_exponential(multiplier=0.1, max=1.0),   # random 0..0.1, 0..0.2, 0..0.4 ... max 1
-    retry=retry_if_exception(is_temporary),                  # only temporary failures
-    before_sleep=self._log_retry,                            # one log line per retry
-    sleep=self._sleep,                                       # tests pass a fake clock
-    reraise=True,                                            # the real last error, not RetryError
+    # 3 tries, or stop early when there is no time left
+    stop=stop_after_attempt(3) | stop_before_delay(budget),
+    # random 0..0.1, then 0..0.2, then 0..0.4 ... never more than 1 s
+    wait=wait_random_exponential(multiplier=0.1, max=1.0),
+    retry=retry_if_exception(is_temporary),  # only temporary failures
+    before_sleep=self._log_retry,  # one log line per retry
+    sleep=self._sleep,  # tests pass a fake clock
+    reraise=True,  # the real last error, not RetryError
 )
 ```
 `asyncio.timeout(budget)` still wraps everything: tenacity decides *when* to retry,
@@ -331,3 +333,86 @@ the timeout guarantees the user never waits longer than 3 s.
 5. What is retry amplification, and how do we avoid it?
 6. How do the retries and the 3 s budget work together?
 7. The Preview Service is completely down. What do retries do for the user, and what will fix it?
+
+## Phase 6: Circuit breaker in Redis (R11)
+
+**Goal.** When the Preview Service (or one website) keeps failing, stop calling it
+for a while: users get their URL at once, and the sick service gets time to recover.
+
+**Story.** The fuse box at home. When a cable is faulty, the fuse "trips" and cuts
+the power at once, instead of letting the cable burn. Later you push the switch up
+ONCE to test: if it holds, power is back; if it trips again, wait longer. Our house
+has one main fuse (the Preview Service) and one small fuse per room (per website):
+a broken lamp in the kitchen must not cut the power in the whole house.
+
+**The three states**
+
+| State | What happens to a call | Leaves the state when |
+|---|---|---|
+| CLOSED | Goes out; failures are counted | 5 failures in a row within 60 s → OPEN |
+| OPEN | Refused at once: `preview_status: skipped` | 30 s have passed → HALF_OPEN |
+| HALF_OPEN | ONE trial call goes out; all others are refused | Trial works → CLOSED; fails → OPEN |
+
+**Why Redis, and how (4 keys, TTLs are the timers)**
+
+| Key | Lives | Means |
+|---|---|---|
+| `cb:<name>:failures` | 60 s from the first failure | The failure counter (fixed window) |
+| `cb:<name>:open` | 30 s | Exists = OPEN. Redis deletes it, which ends the OPEN state |
+| `cb:<name>:tripped` | 1 day | "Must prove itself": no `open` + `tripped` = HALF_OPEN |
+| `cb:<name>:trial` | the call budget | Who is doing the one trial (`SET NX`: one winner among all workers) |
+
+All Gunicorn workers and all copies of the app share ONE breaker. Each step is ONE
+atomic Redis command (`INCR`, `SET NX`, `MGET`), so no lock is needed.
+
+**Who is to blame?**
+
+| Failure | Blame | Breaker that counts it |
+|---|---|---|
+| Cannot connect (1 s connect timeout), `500`, `503`, bad JSON | Preview Service | `preview-service` |
+| `502` (website failed), `504` / slow answer (website too slow) | The website | `preview-domain:<host>` |
+| `4xx` (`blocked_url`...) | Nobody: a decision | None |
+
+**Proved for real (Docker):** see the Phase 6 summary; previews are `skipped` in
+milliseconds after the breaker trips, and the keys are visible in Redis.
+
+**What changed**
+
+| File | Change |
+|---|---|
+| `app/resilience/circuit_breaker.py` (new) | `CircuitBreaker`, `BreakerPolicy`, `BreakerState`, the `BreakerStore` interface, `RedisBreakerStore`, `MemoryBreakerStore` |
+| `app/clients/preview_breaker.py` (new) | `CircuitBreakingPreviewClient`: a `PreviewClient` that wraps another one (decorator pattern), service + per-website breakers |
+| `app/clients/preview_client.py` | `Fault` (service / target), `PreviewOutcome.fault`, `PreviewOutcome.skipped()`, who-is-to-blame rules |
+| `app/main.py` | 1 s connect timeout; Redis store (memory without Redis); the wrapper around the client |
+| `app/core/config.py` | `PREVIEW_BREAKER_FAILURES` (5), `_WINDOW_SECONDS` (60), `_OPEN_SECONDS` (30) |
+| `app/schemas/url.py` | `skipped` explained in Swagger |
+| `docs/adr/0005-...` | Why hand-written, why Redis, fail open, known gap |
+| Tests | `test_circuit_breaker.py` (states with a fake clock, stores against REAL Redis), `test_preview_breaker.py`, `test_preview_breaker_redis.py`, end-to-end in `test_url_preview.py` |
+
+**Key ideas for the review**
+
+- **Fail fast:** an open breaker answers in milliseconds instead of a 3 s timeout.
+- **Fail open:** if Redis (the breaker's memory) is down, calls go through. A safety device must never become a new way to fail.
+- **Half-open with ONE trial:** a recovering service is not flooded by every waiting caller at once.
+- **Bulkhead thinking:** one breaker per website, so one bad site can't stop all previews.
+- **Retries + breaker together:** retries inside one call (short hiccup); the breaker across many calls (real outage). One logical call = one success or failure for the breaker.
+
+**Tradeoffs**
+
+| Choice | Gain | Cost |
+|---|---|---|
+| State in Redis | All workers agree at once | 2 small Redis round trips per URL creation |
+| Fail open | Redis down never stops previews | No protection while Redis is down |
+| Fixed window (TTL from the first failure) | One atomic command, simple | Less exact than a sliding window |
+| `skipped`, not `failed` | We know these were never tried: easy to backfill | One more status to explain |
+
+**Questions for the learning session**
+
+1. Name the three states and what moves the breaker from one to the next.
+2. Why one trial call in HALF_OPEN, not all of them?
+3. Why keep the breaker's state in Redis and not in a Python variable?
+4. How does a Redis TTL replace a timer?
+5. Why one breaker per website as well as one for the service?
+6. Who is to blame for a `502` from the Preview Service? For a `503`? For a `422`?
+7. Redis is down. What does our breaker do, and why?
+8. What is the difference between retries and a circuit breaker? Why use both?

@@ -113,6 +113,9 @@ Settings are read from environment variables (or `.env`); see [.env.example](.en
 | `PREVIEW_RETRY_ATTEMPTS` | `3` | Tries in total (1–5; 1 = no retry). Only temporary failures are retried: 502/503/504, refused or dropped connection. See [ADR 0004](docs/adr/0004-retry-preview-calls-with-tenacity.md) |
 | `PREVIEW_RETRY_BASE_SECONDS` | `0.1` | Ceiling of the first wait; it doubles each retry. The real wait is random between 0 and the ceiling (jitter) |
 | `PREVIEW_RETRY_MAX_SECONDS` | `1.0` | No wait is ever longer than this. Must be at least `PREVIEW_RETRY_BASE_SECONDS` |
+| `PREVIEW_BREAKER_FAILURES` | `5` | Failures in a row that trip a circuit breaker (one for the Preview Service, one per website). See [ADR 0005](docs/adr/0005-circuit-breakers-in-redis.md) |
+| `PREVIEW_BREAKER_WINDOW_SECONDS` | `60` | Failures older than this are forgotten |
+| `PREVIEW_BREAKER_OPEN_SECONDS` | `30` | How long a tripped breaker skips previews (`preview_status: skipped`, instant) before one trial call |
 | `CORS_ALLOW_CREDENTIALS` | `false` | Cookies on cross-site calls (not needed: tokens go in the `Authorization` header). Refused together with `*` |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Behind a reverse proxy: the proxy's IP, so the real client IP is used |
 
