@@ -7,7 +7,7 @@ import httpx
 import pytest
 import respx
 
-from app.clients.preview_client import HttpPreviewClient, PreviewOutcome
+from app.clients.preview_client import HttpPreviewClient
 from app.core.logging import request_id_var
 from app.models.url import PreviewStatus
 
@@ -84,7 +84,11 @@ async def test_an_error_answer_is_a_failed_outcome(
         status, json={"error": {"code": "x", "message": "y", "details": None}}
     )
 
-    assert await preview_client.fetch(TARGET) == PreviewOutcome.failed()
+    outcome = await preview_client.fetch(TARGET)
+
+    # Who is to blame (fault) is checked in test_preview_breaker.py
+    assert outcome.status is PreviewStatus.FAILED
+    assert (outcome.title, outcome.description, outcome.favicon) == (None, None, None)
 
 
 @pytest.mark.parametrize(

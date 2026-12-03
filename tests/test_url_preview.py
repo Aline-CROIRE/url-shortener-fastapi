@@ -139,6 +139,24 @@ def test_a_short_hiccup_is_retried_and_the_preview_still_arrives(
     assert route.call_count == 3
 
 
+def test_a_dead_preview_service_is_skipped_after_a_few_failures(
+    db_client: TestClient, owner_id: int, mock_preview: respx.MockRouter
+) -> None:
+    # Circuit breaker (Phase 6): 5 failures in a row trip it; then no more calls
+    route = mock_preview.post(ENDPOINT).mock(side_effect=httpx.ConnectError("down"))
+    for number in range(5):
+        db_client.post("/api/v1/urls/", json={"original_url": f"https://site{number}.example/"})
+    calls_before = route.call_count
+
+    start = time.perf_counter()
+    response = create(db_client)
+
+    assert response.status_code == 201
+    assert response.json()["preview_status"] == "skipped"
+    assert route.call_count == calls_before  # the Preview Service was not called
+    assert time.perf_counter() - start < 0.5  # instant, not a timeout
+
+
 def test_a_slow_preview_service_does_not_keep_the_user_waiting(
     db_client: TestClient, owner_id: int, mock_preview: respx.MockRouter
 ) -> None:
