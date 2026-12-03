@@ -132,6 +132,12 @@ class Settings(BaseSettings):
     # The most a user waits for a preview while creating a URL; then the URL is
     # created anyway with preview_status = "failed"
     preview_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
+    # Retries for TEMPORARY failures only (502/503/504, refused or dropped connection),
+    # always inside preview_timeout_seconds. Attempts = tries in total (1 = no retry)
+    preview_retry_attempts: int = Field(default=3, ge=1, le=5)
+    # Backoff: wait a random time between 0 and base x 2^n, never more than max
+    preview_retry_base_seconds: float = Field(default=0.1, gt=0, le=5)
+    preview_retry_max_seconds: float = Field(default=1.0, gt=0, le=10)
     # ---------- production sizing (see app/core/capacity.py for the math) ----------
     # Gunicorn worker processes. Empty = 2 x CPU cores + 1. The standard name
     # (Uvicorn and most hosting platforms read WEB_CONCURRENCY too).
@@ -308,6 +314,19 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"PREVIEW_MODE={self.preview_mode} needs PREVIEW_SERVICE_URL "
                 "(e.g. http://preview:8001)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_preview_retry_waits(self) -> "Settings":
+        """Refuse a first wait longer than the longest wait allowed.
+
+        Raises:
+            ValueError: If PREVIEW_RETRY_BASE_SECONDS > PREVIEW_RETRY_MAX_SECONDS.
+        """
+        if self.preview_retry_base_seconds > self.preview_retry_max_seconds:
+            raise ValueError(
+                "PREVIEW_RETRY_BASE_SECONDS must not be larger than PREVIEW_RETRY_MAX_SECONDS"
             )
         return self
 

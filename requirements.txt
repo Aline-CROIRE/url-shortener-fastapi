@@ -82,6 +82,8 @@ certifi==2026.10.23
 # Calls to other services (Module 9: the Preview Service), async, one shared client
 httpx==0.28.1
 httpcore==1.0.9
+# Retries with exponential backoff + jitter for those calls (Module 9, Phase 5)
+tenacity==9.2.1
 
 # Metrics: Prometheus client (GET /metrics), multiprocess mode under Gunicorn
 prometheus-client==0.26.0

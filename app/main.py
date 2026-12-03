@@ -13,7 +13,7 @@ from slowapi.errors import RateLimitExceeded
 from app.api.router import router
 from app.api.routes import health, metrics, redirect
 from app.cache import NullRedirectCache, RedirectCache, RedisRedirectCache
-from app.clients.preview_client import HttpPreviewClient
+from app.clients.preview_client import HttpPreviewClient, RetryPolicy
 from app.core.config import Settings, get_settings
 from app.core.error_handlers import register_exception_handlers
 from app.core.logging import setup_logging
@@ -98,7 +98,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 timeout=settings.preview_timeout_seconds, trust_env=False
             )
             app.state.preview_client = HttpPreviewClient(
-                preview_http, settings.preview_service_url, settings.preview_timeout_seconds
+                preview_http,
+                settings.preview_service_url,
+                settings.preview_timeout_seconds,
+                retry=RetryPolicy.from_settings(settings),
             )
 
         yield  # the app handles requests here
