@@ -176,7 +176,8 @@ class URLRead(ORMModel):
     preview_status: PreviewStatus | None = Field(
         description=(
             "ok = filled from the page; failed = the page or the Preview Service did not "
-            "answer; pending = not done yet; skipped = not tried; null = never asked"
+            "answer; pending = not done yet; skipped = not tried because the Preview "
+            "Service or the website kept failing (circuit breaker open); null = never asked"
         )
     )
     preview_fetched_at: datetime | None = Field(description="When the page was read")

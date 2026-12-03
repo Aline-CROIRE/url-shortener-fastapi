@@ -13,6 +13,7 @@ from slowapi.errors import RateLimitExceeded
 from app.api.router import router
 from app.api.routes import health, metrics, redirect
 from app.cache import NullRedirectCache, RedirectCache, RedisRedirectCache
+from app.clients.preview_breaker import CircuitBreakingPreviewClient
 from app.clients.preview_client import HttpPreviewClient, RetryPolicy
 from app.core.config import Settings, get_settings
 from app.core.error_handlers import register_exception_handlers
@@ -27,10 +28,19 @@ from app.core.middleware import (
 from app.core.rate_limit import limiter, rate_limit_exceeded_handler
 from app.core.tracing import instrument_api, instrument_engines, setup_tracing
 from app.db.database import create_engine, create_read_engine, create_session_factory
+from app.resilience.circuit_breaker import (
+    BreakerPolicy,
+    BreakerStore,
+    MemoryBreakerStore,
+    RedisBreakerStore,
+)
 from app.worker.tasks import track_click_task
 from app.worker.tracker import CeleryClickTracker
 
 logger = logging.getLogger(__name__)
+
+# Seconds to OPEN a connection to the Preview Service (inside our own network)
+PREVIEW_CONNECT_TIMEOUT_SECONDS = 1.0
 
 OPENAPI_TAGS = [
     {"name": "Auth", "description": "Register, log in and refresh JWT tokens."},
@@ -93,15 +103,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         preview_http: httpx.AsyncClient | None = None
         app.state.preview_client = None
         if settings.preview_mode == "sync":
-            # trust_env=False: an internal call must never go through an HTTP proxy
+            # trust_env=False: an internal call must never go through an HTTP proxy.
+            # A short CONNECT timeout: on our own network a live service accepts in
+            # milliseconds, so "no connection after 1 s" means it is down
             preview_http = httpx.AsyncClient(
-                timeout=settings.preview_timeout_seconds, trust_env=False
+                timeout=httpx.Timeout(
+                    settings.preview_timeout_seconds, connect=PREVIEW_CONNECT_TIMEOUT_SECONDS
+                ),
+                trust_env=False,
             )
-            app.state.preview_client = HttpPreviewClient(
+            http_client = HttpPreviewClient(
                 preview_http,
                 settings.preview_service_url,
                 settings.preview_timeout_seconds,
                 retry=RetryPolicy.from_settings(settings),
+            )
+            # Circuit breakers in Redis, shared by every worker (memory without Redis)
+            breaker_store: BreakerStore = (
+                RedisBreakerStore(redis_client) if redis_client else MemoryBreakerStore()
+            )
+            app.state.preview_client = CircuitBreakingPreviewClient(
+                http_client, breaker_store, BreakerPolicy.from_settings(settings)
             )
 
         yield  # the app handles requests here

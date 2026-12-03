@@ -14,6 +14,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from typing import Protocol, Self
 from urllib.parse import urlsplit
 
@@ -93,6 +94,13 @@ def describe(error: BaseException | None) -> str:
     return type(error).__name__  # "ConnectError"
 
 
+class Fault(StrEnum):
+    """Who is to blame for a failed preview (each one has its own circuit breaker)."""
+
+    SERVICE = "service"  # the Preview Service: down, 500, 503, a broken answer
+    TARGET = "target"  # the website: it failed (502) or was too slow (504, timeout)
+
+
 @dataclass(frozen=True)
 class PreviewOutcome:
     """The result of asking for a preview. A failure is a value, not an exception."""
@@ -102,11 +110,40 @@ class PreviewOutcome:
     description: str | None = None
     favicon: str | None = None
     fetched_at: datetime | None = None
+    fault: Fault | None = None  # None: success, or a decision like 422 blocked_url
 
     @classmethod
-    def failed(cls) -> Self:
+    def failed(cls, fault: Fault | None = None) -> Self:
         """No preview: the service or the website failed. The URL is created anyway."""
-        return cls(status=PreviewStatus.FAILED)
+        return cls(status=PreviewStatus.FAILED, fault=fault)
+
+    @classmethod
+    def skipped(cls) -> Self:
+        """Not even tried: a circuit breaker is open (the service or website is failing)."""
+        return cls(status=PreviewStatus.SKIPPED)
+
+
+def fault_of_status(status_code: int) -> Fault | None:
+    """Blame for a non-200 answer: 502/504 = the website, 4xx = nobody, else the service."""
+    if status_code in (httpx.codes.BAD_GATEWAY, httpx.codes.GATEWAY_TIMEOUT):
+        return Fault.TARGET
+    if 400 <= status_code < 500:  # a decision (blocked_url, not_html...): same every time
+        return None
+    return Fault.SERVICE  # 500 (a bug), 503 (overloaded), or anything unexpected
+
+
+def fault_of_error(error: Exception) -> Fault:
+    """Blame for a call that got no answer at all.
+
+    Could not CONNECT (refused, or no answer within the short connect timeout):
+    the Preview Service is down. Connected, but the answer was too slow: the
+    service was busy fetching the website, so the website is to blame.
+    """
+    if isinstance(error, httpx.ConnectError | httpx.ConnectTimeout):
+        return Fault.SERVICE
+    if isinstance(error, TimeoutError | httpx.TimeoutException):
+        return Fault.TARGET
+    return Fault.SERVICE  # dropped connection, broken HTTP: the service misbehaved
 
 
 class PreviewClient(Protocol):
@@ -183,16 +220,16 @@ class HttpPreviewClient:
             response = error.response
         except (TimeoutError, httpx.HTTPError) as error:
             logger.warning("Preview Service unreachable: %s", type(error).__name__)
-            return PreviewOutcome.failed()
+            return PreviewOutcome.failed(fault_of_error(error))
 
         if response.status_code != httpx.codes.OK:
             logger.info("No preview: the Preview Service answered %s", response.status_code)
-            return PreviewOutcome.failed()
+            return PreviewOutcome.failed(fault_of_status(response.status_code))
         try:
             answer = PreviewAnswer.model_validate_json(response.content)
         except ValidationError:
             logger.warning("Preview Service sent an answer we do not understand")
-            return PreviewOutcome.failed()
+            return PreviewOutcome.failed(Fault.SERVICE)  # it broke our contract
         return PreviewOutcome(
             status=PreviewStatus.OK,
             title=cut(answer.title, TITLE_MAX_LENGTH),

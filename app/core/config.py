@@ -138,6 +138,12 @@ class Settings(BaseSettings):
     # Backoff: wait a random time between 0 and base x 2^n, never more than max
     preview_retry_base_seconds: float = Field(default=0.1, gt=0, le=5)
     preview_retry_max_seconds: float = Field(default=1.0, gt=0, le=10)
+    # Circuit breakers (one for the Preview Service, one per website): after this
+    # many failures in a row inside the window, previews are skipped at once for
+    # open_seconds, then ONE trial call decides. State in Redis (REDIS_URL)
+    preview_breaker_failures: int = Field(default=5, ge=1, le=100)
+    preview_breaker_window_seconds: float = Field(default=60, gt=0, le=3600)
+    preview_breaker_open_seconds: float = Field(default=30, gt=0, le=3600)
     # ---------- production sizing (see app/core/capacity.py for the math) ----------
     # Gunicorn worker processes. Empty = 2 x CPU cores + 1. The standard name
     # (Uvicorn and most hosting platforms read WEB_CONCURRENCY too).
