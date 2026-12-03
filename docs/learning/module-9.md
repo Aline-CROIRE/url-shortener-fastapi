@@ -416,3 +416,66 @@ milliseconds after the breaker trips, and the keys are visible in Redis.
 6. Who is to blame for a `502` from the Preview Service? For a `503`? For a `422`?
 7. Redis is down. What does our breaker do, and why?
 8. What is the difference between retries and a circuit breaker? Why use both?
+
+## Phase 7: Service discovery with Consul (R11)
+
+**Goal.** The shortener finds the Preview Service by asking "which instances are
+healthy right now?", instead of using one fixed address.
+
+**Story.** Consul is the phone book of a city where shops open, close and move
+every day. Each shop (instance) writes its own entry when it opens, and an
+inspector (the health check) visits every 10 seconds: a shop that doesn't answer
+the door is hidden from the book, and removed after a minute. The shortener looks
+up "preview", gets only the open shops, and picks one at random so no shop gets
+all the customers. It copies the page into its notebook for 10 seconds instead of
+reading the book on every visit. If the phone book office burns down, it keeps
+using its notebook (or the one address it knows by heart).
+
+**The flow**
+
+1. Preview Service starts → `PUT /v1/agent/service/register` (its IP, port 8001, check `GET /health` every 10 s). In the background, so a missing Consul never delays its start; again every 30 s.
+2. Consul calls `/health` on each instance; failing ones are hidden; critical for 1 min = removed.
+3. Shortener creates a URL → `GET /v1/health/service/preview?passing=true` (cached 10 s) → random healthy instance → `POST /api/v1/preview`.
+4. A retry asks the locator again, so it can go to another instance.
+5. Preview Service stops → `PUT /v1/agent/service/deregister/<id>`.
+
+**What changed**
+
+| File | Change |
+|---|---|
+| `preview_service/discovery.py` (new) | `Registration` (its entry + health check), `ConsulRegistrar` (register, deregister, `keep_registered` loop) |
+| `preview_service/main.py`, `config.py` | Registers during the lifespan when `PREVIEW_CONSUL_URL` is set; `PREVIEW_ADVERTISE_*`, `PREVIEW_CONSUL_TOKEN` |
+| `app/clients/discovery.py` (new) | `ServiceLocator` (interface), `StaticLocator`, `ConsulLocator` (healthy only, random, 10 s cache, stale list or fallback when Consul is down) |
+| `app/clients/preview_client.py` | Asks the locator on every attempt; no instance = `failed`, blamed on the service |
+| `app/main.py`, `app/core/config.py` | `PREVIEW_DISCOVERY` (static / consul), `CONSUL_URL`, `CONSUL_TOKEN`, `PREVIEW_CONSUL_SERVICE`, `PREVIEW_DISCOVERY_CACHE_SECONDS` |
+| `docker-compose.yml` / `.prod.yml` | `consul` (dev: UI on 127.0.0.1:8500; prod: server with a volume, no ports); preview ports `8001-8003` for `--scale` |
+| `docs/adr/0006-...` | Why Consul, client-side discovery, the trade-offs |
+
+**Key ideas for the review**
+
+- **Service registry:** a live list of instances. **Self-registration:** each instance writes its own entry.
+- **Health checks** are done by Consul, not by the caller: callers only ever see healthy instances.
+- **Client-side load balancing:** the caller picks the instance (vs a load balancer in the middle).
+- **Caching + fallback:** discovery must not become a new single point of failure.
+- **Discovery vs circuit breaker:** Consul hides one *instance* that is sick; the breaker stops calls when the whole *service* is failing.
+
+**Tradeoffs**
+
+| Choice | Gain | Cost |
+|---|---|---|
+| Consul (vs fixed address) | Several instances, unhealthy ones skipped | One more container to run and secure |
+| Client-side choice (vs load balancer) | No extra hop | Every caller needs discovery code |
+| 10 s cache | Consul not asked on every request | A list can be a little out of date |
+| Stale list / fallback when Consul is down | Previews keep working | Might call an instance that just died (retries + breaker cover it) |
+| Dev mode Consul | Zero setup | Forgets everything on restart (we re-register every 30 s) |
+
+**Questions for the learning session**
+
+1. What problem does service discovery solve that a fixed address can't?
+2. Who registers the Preview Service in Consul, when, and what is in the entry?
+3. Who runs the health check, and what happens to an instance that fails it?
+4. Why does the shortener cache Consul's answer, and what does it do when Consul is down?
+5. What is client-side load balancing? Where does it happen in our code?
+6. Why ask the locator again on every retry?
+7. Why does the Preview Service register in the background instead of before it starts?
+8. Consul hides a sick instance; the circuit breaker stops calls. What is the difference?

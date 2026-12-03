@@ -12,6 +12,7 @@ and the old one's status becomes "Superseded by ADR-XXXX".
 | [0003](0003-preview-service-layout-and-shared-code.md) | `preview_service/` is its own package; services share contracts, not code | Accepted |
 | [0004](0004-retry-preview-calls-with-tenacity.md) | Retry temporary Preview Service failures with tenacity: full-jitter backoff, inside the time budget, at one layer only | Accepted |
 | [0005](0005-circuit-breakers-in-redis.md) | Hand-written circuit breakers (service + per website), state in Redis, fail open | Accepted |
+| [0006](0006-service-discovery-with-consul.md) | Service discovery with Consul's HTTP API: self-registration + health checks, client-side load balancing, cached lookups with a fallback | Accepted |
 
 ## Template
 

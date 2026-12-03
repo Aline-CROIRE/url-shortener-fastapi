@@ -108,7 +108,12 @@ Settings are read from environment variables (or `.env`); see [.env.example](.en
 | `BASE_URL` / `OWN_HOSTS` | `http://localhost:8000` / empty | This shortener's own host names: short links may not point to them |
 | `CORS_ALLOWED_ORIGINS` | empty | Web pages allowed to call the API from a browser, e.g. `http://localhost:5173,https://app.example.com`. Empty = none. See the [frontend CORS guide](docs/frontend-cors-guide.md) |
 | `PREVIEW_MODE` | `off` (Compose: `sync`) | `sync`: creating a URL asks the Preview Service for its title, description and favicon. `off`: no previews |
-| `PREVIEW_SERVICE_URL` | empty (Compose: `http://preview:8001`) | Where the Preview Service listens; required when `PREVIEW_MODE` is not `off` |
+| `PREVIEW_DISCOVERY` | `static` (Compose: `consul`) | `static`: use `PREVIEW_SERVICE_URL`. `consul`: ask Consul for healthy instances and pick one at random. See [ADR 0006](docs/adr/0006-service-discovery-with-consul.md) |
+| `PREVIEW_SERVICE_URL` | empty (Compose: `http://preview:8001`) | Where the Preview Service listens; required for `static`, the fallback for `consul` (used while Consul cannot be reached) |
+| `CONSUL_URL` | empty (Compose: `http://consul:8500`) | Consul's HTTP API; required for `PREVIEW_DISCOVERY=consul` |
+| `CONSUL_TOKEN` | empty | Consul ACL token (production) |
+| `PREVIEW_CONSUL_SERVICE` | `preview` | The name the Preview Service registers under |
+| `PREVIEW_DISCOVERY_CACHE_SECONDS` | `10` | How long a list of healthy instances is reused before Consul is asked again |
 | `PREVIEW_TIMEOUT_SECONDS` | `3.0` | The longest a user waits for a preview (all attempts and waits together); after that the URL is created with `preview_status: failed` |
 | `PREVIEW_RETRY_ATTEMPTS` | `3` | Tries in total (1–5; 1 = no retry). Only temporary failures are retried: 502/503/504, refused or dropped connection. See [ADR 0004](docs/adr/0004-retry-preview-calls-with-tenacity.md) |
 | `PREVIEW_RETRY_BASE_SECONDS` | `0.1` | Ceiling of the first wait; it doubles each retry. The real wait is random between 0 and the ceiling (jitter) |
@@ -142,11 +147,14 @@ flowchart LR
         prometheus["prometheus<br/>(profile monitoring)"]
         jaeger["jaeger<br/>(profile tracing)"]
         preview["preview (Module 9)<br/>FastAPI on port 8001<br/>reads title, description, favicon"]
+        consul["consul (Module 9)<br/>service discovery<br/>UI on 8500 (dev only)"]
     end
     web(["Public websites"])
 
     client -->|HTTP| app
     app -->|"POST /api/v1/preview<br/>on create, 3 s budget, X-Request-ID"| preview
+    preview -->|"registers itself,<br/>Consul checks /health"| consul
+    app -->|"healthy preview instances?<br/>(cached 10 s)"| consul
     client -.->|"try it: 127.0.0.1:8001/docs (dev only)"| preview
     preview -->|"GET page (SSRF-checked)"| web
     app -->|step 1: look up short code| cache
@@ -174,7 +182,11 @@ flowchart LR
   The app calls it right after a new URL is saved (`PREVIEW_MODE=sync`) and stores the result with
   `preview_status` (`ok` / `failed`). A slow or stopped Preview Service never fails the request:
   the URL is created anyway (`201`, `preview_status: failed`). The app does not wait for it at
-  startup either (no `depends_on`).
+  startup either (no `depends_on`). Short hiccups are retried (ADR 0004); while it keeps failing,
+  a circuit breaker skips it at once (`preview_status: skipped`, ADR 0005).
+- **consul** is the phone book of services (ADR 0006). Each Preview Service instance registers
+  itself with a `/health` check; the app asks for the healthy ones and picks one at random.
+  Try two instances: `docker compose up -d --scale preview=2`, then open http://localhost:8500.
 - **Observability (optional):** Prometheus scrapes `/metrics`; the app and the worker send
   trace spans to Jaeger when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Logs are JSON on stdout.
 - **One Redis server, two DB numbers:** DB 0 caches redirects and holds the rate-limit
