@@ -1,7 +1,8 @@
 """Build the Preview Service app: settings, one shared HTTP client, routes, error answers."""
 
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import httpx
 from fastapi import FastAPI, Request
@@ -11,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from preview_service.api import health, preview
 from preview_service.config import PreviewSettings, get_settings
+from preview_service.discovery import ConsulRegistrar, Registration
 from preview_service.request_log import RequestIdMiddleware, setup_logging
 from preview_service.services.errors import PreviewError
 from preview_service.services.fetcher import PageFetcher
@@ -42,6 +44,35 @@ def build_http_client(settings: PreviewSettings) -> httpx.AsyncClient:
     )
 
 
+@asynccontextmanager
+async def consul_registration(settings: PreviewSettings) -> AsyncIterator[None]:
+    """Stay registered in Consul while the app runs (nothing to do without CONSUL_URL).
+
+    Its own small HTTP client: Consul is internal, so none of the fetcher's
+    untrusted-website rules (bot User-Agent, no keep-alive...) apply.
+    """
+    if not settings.consul_url:
+        yield
+        return
+    async with httpx.AsyncClient(timeout=2.0, trust_env=False) as consul_client:
+        registrar = ConsulRegistrar(
+            consul_client,
+            settings.consul_url,
+            Registration.from_settings(settings),
+            token=settings.consul_token.get_secret_value(),
+            refresh_seconds=settings.register_refresh_seconds,
+        )
+        # In the background: a slow or missing Consul never delays our startup
+        task = asyncio.create_task(registrar.keep_registered())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            await registrar.deregister()
+
+
 def error_response(
     status_code: int, code: str, message: str, details: object = None
 ) -> JSONResponse:
@@ -68,7 +99,8 @@ def create_app(
         # throw away its connection pool and TLS setup every time
         async with build_http_client(settings) as client:
             app.state.fetcher = PageFetcher(client, UrlGuard(resolver), settings)
-            yield  # the app handles requests here
+            async with consul_registration(settings):
+                yield  # the app handles requests here
         # Leaving "async with" closes the client and its connections
 
     app = FastAPI(
