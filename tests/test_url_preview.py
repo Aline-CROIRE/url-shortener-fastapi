@@ -106,7 +106,8 @@ def test_the_preview_is_stored_and_shown_later(
 def test_the_url_is_created_even_when_the_preview_fails(
     db_client: TestClient, owner_id: int, mock_preview: respx.MockRouter, failure: Any
 ) -> None:
-    mock_preview.post(ENDPOINT).mock(side_effect=[failure])
+    # The same failure on every attempt (temporary ones are retried, Phase 5)
+    mock_preview.post(ENDPOINT).mock(side_effect=[failure] * 3)
 
     response = create(db_client)
 
@@ -117,6 +118,25 @@ def test_the_url_is_created_even_when_the_preview_fails(
     assert body["preview_fetched_at"] is None
     # The link itself works
     assert db_client.get(f"/{body['short_code']}").status_code == 302
+
+
+def test_a_short_hiccup_is_retried_and_the_preview_still_arrives(
+    db_client: TestClient, owner_id: int, mock_preview: respx.MockRouter
+) -> None:
+    # The Preview Service was restarting: refused once, busy once, then fine
+    route = mock_preview.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.ConnectError("restarting"),
+            httpx.Response(503),
+            httpx.Response(200, json=GOOD_ANSWER),
+        ]
+    )
+
+    response = create(db_client)
+
+    assert response.status_code == 201
+    assert response.json()["preview_status"] == "ok"
+    assert route.call_count == 3
 
 
 def test_a_slow_preview_service_does_not_keep_the_user_waiting(
