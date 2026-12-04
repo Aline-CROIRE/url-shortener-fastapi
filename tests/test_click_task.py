@@ -16,7 +16,8 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.models import URL, Click, User
+from app.messaging.events import CLICK_RECORDED
+from app.models import URL, Click, OutboxEvent, User
 from app.services import clicks as clicks_module
 from app.services.clicks import ClickEvent
 from app.worker import db as worker_db_module
@@ -46,6 +47,41 @@ def saved(session: Session, url: URL) -> tuple[int, list[Click]]:
 def run_task(*args: Any) -> Any:
     """Run the task in THIS thread, like a worker would (retries included)."""
     return track_click_task.apply(args=args).get()
+
+
+# ---------- click events for the analytics read model (Module 9, Phase 10) ----------
+
+
+def click_events(session: Session, url: URL) -> list[OutboxEvent]:
+    session.expire_all()
+    return [
+        event
+        for event in session.scalars(select(OutboxEvent)).all()
+        if event.event_type == CLICK_RECORDED and event.payload["url_id"] == url.id
+    ]
+
+
+def test_with_analytics_events_on_the_click_also_writes_an_outbox_event(
+    worker_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    on = get_settings().model_copy(
+        update={"analytics_events": True, "kafka_bootstrap_servers": "kafka:9092"}
+    )
+    monkeypatch.setattr("app.worker.tasks.get_settings", lambda: on)
+    url = seed_url(worker_db)
+
+    run_task(url.id, "203.0.113.9", "Mozilla/5.0", None, CLICK_TIME.isoformat())
+
+    [event] = click_events(worker_db, url)  # in the SAME transaction as the click
+    assert event.payload["clicked_at"] == "2026-11-27T09:30:00Z"
+
+
+def test_with_analytics_events_off_no_event_is_written(worker_db: Session) -> None:
+    url = seed_url(worker_db)
+
+    run_task(url.id, "203.0.113.9", "Mozilla/5.0", None, CLICK_TIME.isoformat())
+
+    assert click_events(worker_db, url) == []
 
 
 # ---------- the happy path ----------
@@ -152,8 +188,8 @@ def test_database_hiccup_is_retried_and_counted_once(
     real_statements = clicks_module.click_statements
     failures = iter([True, True])  # the first two tries fail, the third works
 
-    def flaky_statements(event: ClickEvent, *location: Any) -> Any:
-        insert, update = real_statements(event, *location)
+    def flaky_statements(event: ClickEvent, *location: Any, **options: Any) -> Any:
+        insert, update = real_statements(event, *location)[:2]
         if next(failures, False):
             # Fails AFTER the INSERT ran: the whole try must be rolled back
             return insert, _raise_operational_error()
@@ -174,7 +210,7 @@ def test_task_gives_up_after_max_retries(
     url = seed_url(worker_db)
     tries = []
 
-    def always_failing(event: ClickEvent, *location: Any) -> Any:
+    def always_failing(event: ClickEvent, *location: Any, **options: Any) -> Any:
         tries.append(1)
         raise OperationalError("UPDATE urls ...", {}, Exception("server closed the connection"))
 
@@ -191,7 +227,7 @@ def test_other_errors_are_not_retried(worker_db: Session, monkeypatch: pytest.Mo
     url = seed_url(worker_db)
     tries = []
 
-    def bug(event: ClickEvent, *location: Any) -> Any:
+    def bug(event: ClickEvent, *location: Any, **options: Any) -> Any:
         tries.append(1)
         raise ValueError("a bug, not a hiccup")
 
@@ -229,7 +265,7 @@ def test_other_integrity_errors_are_not_hidden(
 ) -> None:
     url = seed_url(worker_db)
 
-    def breaks_a_check(event: ClickEvent, *location: Any) -> Any:
+    def breaks_a_check(event: ClickEvent, *location: Any, **options: Any) -> Any:
         # click_count >= 0 is a CHECK constraint: a bug, not a missing URL
         return (text(f"UPDATE urls SET click_count = -1 WHERE id = {event.url_id}"),)
 

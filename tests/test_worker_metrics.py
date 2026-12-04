@@ -62,7 +62,7 @@ def test_retries_and_failures_are_counted(
     url = seed_url(worker_db)
     deadlock = text("DO $$ BEGIN RAISE EXCEPTION 'x' USING ERRCODE = '40P01'; END $$")
 
-    def always_deadlocks(event: Any, *location: Any) -> Any:
+    def always_deadlocks(event: Any, *location: Any, **options: Any) -> Any:
         return (deadlock,)
 
     monkeypatch.setattr("app.worker.tasks.click_statements", always_deadlocks)
