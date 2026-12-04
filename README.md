@@ -228,6 +228,11 @@ flowchart LR
   **analytics-consumer** (group `analytics-read-model`) counts each event once into
   `url_click_totals` and `url_daily_clicks`. `GET /api/v1/analytics/{code}/daily/` reads only
   those tables: fast at any size, a moment behind the clicks (eventual consistency).
+- **URL history (event sourcing, ADR 0011):** every change to a URL (created, updated, archived by
+  the nightly job, deleted) is appended to `url_events` in the same transaction, numbered per URL;
+  a trigger makes the table append-only. `python -m app.scripts.rebuild_urls` replays each URL's
+  events and reports rows that disagree (`--apply` repairs them, `--backfill` gives URLs made
+  before this a first `url.imported` event).
 - **consul** is the phone book of services (ADR 0006). Each Preview Service instance registers
   itself with a `/health` check; the app asks for the healthy ones and picks one at random.
   Try two instances: `docker compose up -d --scale preview=2`, then open http://localhost:8500.
@@ -371,6 +376,7 @@ erDiagram
 | `GET` | `/api/v1/urls/{short_code}/` | URL details | Owner or Admin |
 | `PUT` | `/api/v1/urls/{short_code}/` | Update a URL | Owner or Admin |
 | `DELETE` | `/api/v1/urls/{short_code}/` | Soft-delete a URL | Owner or Admin |
+| `GET` | `/api/v1/urls/{short_code}/history/` | Every change to the URL (event sourcing), the state replayed from them, and whether it matches the stored URL ([ADR 0011](docs/adr/0011-event-sourcing-url-history.md)) | Owner or Admin |
 | `GET` | `/api/v1/analytics/{short_code}/` | Click analytics | Premium or Admin; own URLs (Admin: any) |
 | `GET` | `/api/v1/analytics/{short_code}/daily/` | Clicks per day from the CQRS read model (fast, may be a moment behind) | Premium or Admin; own URLs (Admin: any) |
 | `GET` | `/{short_code}/` | Redirect (302) | Anyone |

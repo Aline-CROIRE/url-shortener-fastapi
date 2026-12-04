@@ -755,3 +755,56 @@ is noticed (the receipt number is in the "already counted" list) and not counted
 6. What is eventual consistency? Show it with `/analytics/{code}/` vs `/analytics/{code}/daily/`.
 7. Why does the click event carry no IP address or user agent?
 8. How would you rebuild the read model from scratch?
+
+## Phase 11: Event sourcing for URL history (R11)
+
+**Goal.** Know every change to every URL (who, what, when), and be able to rebuild
+a URL from its history.
+
+**Story.** A bank statement vs a balance. The balance (the `urls` row) says what you
+have now; the statement (`url_events`) lists every deposit and withdrawal, numbered,
+and is never edited (a correction is a new line). Add up the statement and you get
+the balance. If the balance ever disagrees with the statement, the statement wins,
+and the bank can recompute the balance (the rebuild script).
+
+**The events**
+
+| Event | When | Data |
+|---|---|---|
+| `url.created` | `POST /api/v1/urls` | Full snapshot (url, alias, expiry, active, title, description, tags, code) |
+| `url.updated` | `PUT` with changes | Only the fields sent (`tags` sorted) |
+| `url.archived` | Nightly archive | `{"is_active": false}`, actor = system (NULL) |
+| `url.deleted` | `DELETE` | `{}` |
+| `url.imported` | `rebuild_urls --backfill` | Snapshot of a URL older than the history |
+
+**What changed**
+
+| File | Change |
+|---|---|
+| `app/models/url_event.py` + migration `97e75b851f86` | `url_events` (UNIQUE url_id + version) + the append-only trigger |
+| `app/services/url_events.py` | Event types, `snapshot()`, `changes()`, `apply()`, `replay()`, `differences()` |
+| `app/repositories/url_events.py` | `append()` (version = max + 1), `for_url()`, the archive's bulk events |
+| `app/services/urls.py` | create / update / delete append events in their transaction; `history()` |
+| `app/repositories/url.py`, `app/worker/tasks.py` | The archive returns ids and writes `url.archived` events |
+| `app/api/routes/urls.py`, `app/schemas/url.py` | `GET /api/v1/urls/{code}/history/` |
+| `app/scripts/rebuild_urls.py` | Report / `--apply` / `--backfill` |
+
+**Key ideas for the review**
+
+- **Event sourcing:** state = replay of an append-only, ordered list of events.
+- **Event vs state:** events are facts ("it was archived"), state is a conclusion.
+- **Projection:** our `urls` row is a projection of the events (like Phase 10's read model).
+- **Optimistic concurrency:** UNIQUE (url_id, version): two writers can't both be version 3.
+- **Append-only, enforced by the database** (a trigger), not just by convention.
+- **Replay is pure:** a fold function with no I/O, so it's easy to test and trust.
+
+**Questions for the learning session**
+
+1. What is event sourcing? How is it different from just keeping an `updated_at` column?
+2. Why must the event be written in the same transaction as the change?
+3. What does UNIQUE (url_id, version) protect against?
+4. Why does a trigger refuse UPDATE on `url_events`, and why is `actor_id → NULL` allowed?
+5. Why does the nightly archive write `url.archived` events? What would replay get wrong without them?
+6. What does `replay()` do with an event type it doesn't know, and why?
+7. Someone ran `UPDATE urls SET original_url = …` by hand. How do you find and fix it?
+8. Why are a preview's title/description and `click_count` NOT in the history?
