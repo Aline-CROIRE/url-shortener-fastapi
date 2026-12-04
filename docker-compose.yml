@@ -15,6 +15,19 @@ x-app-environment: &app-environment
   # Tracing: empty = off. With Jaeger (--profile tracing): http://jaeger:4318
   OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
 
+# URL previews (Module 9), shared by the app, the outbox relay and the preview worker.
+# async (default): the app answers at once with preview_status "pending" and writes
+# an outbox event; the relay sends it to RabbitMQ; the worker fills the preview in.
+# sync: the app asks the Preview Service itself (at most 3 s). No depends_on on
+# preview, consul or rabbitmq: the shortener must start and work without them.
+x-preview-environment: &preview-environment
+  PREVIEW_MODE: ${PREVIEW_MODE:-async}
+  # Find healthy Preview Service instances in Consul (without Consul: the fallback below)
+  PREVIEW_DISCOVERY: ${PREVIEW_DISCOVERY:-consul}
+  CONSUL_URL: http://consul:8500
+  PREVIEW_SERVICE_URL: http://preview:8001 # fallback: "preview" = the service name below
+  RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/ # dev-only user; see the prod file
+
 services:
   app:
     build: .
@@ -27,7 +40,7 @@ services:
         required: false # works on a fresh clone without a .env file
     environment:
       # These win over values from .env
-      <<: *app-environment
+      <<: [*app-environment, *preview-environment]
       # Reads go to the replica when set (start it with: --profile replica). Empty = primary.
       DATABASE_REPLICA_URL: ${DATABASE_REPLICA_URL:-}
       # Windows/macOS do not send file-change events into containers; poll instead
@@ -35,14 +48,6 @@ services:
       # Trust X-Forwarded-For only from private (Docker network) addresses, i.e. the
       # gateway, so rate limits see the real client IP behind it
       FORWARDED_ALLOW_IPS: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
-      # New URLs get a preview from the Preview Service (at most 3 s, then "failed").
-      # No depends_on: the shortener must start and work even when preview is down.
-      PREVIEW_MODE: ${PREVIEW_MODE:-sync}
-      # Find healthy Preview Service instances in Consul (no depends_on either:
-      # without Consul the app uses the fallback address below)
-      PREVIEW_DISCOVERY: ${PREVIEW_DISCOVERY:-consul}
-      CONSUL_URL: http://consul:8500
-      PREVIEW_SERVICE_URL: http://preview:8001 # fallback: "preview" = the service name below
     volumes:
       - ./app:/app/app # your code, live inside the container
     depends_on:
@@ -240,6 +245,67 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
+
+  # Message broker for async previews (Module 9). Management UI: http://localhost:15672
+  # (guest / guest, dev only). Queues are durable: messages survive a restart.
+  rabbitmq:
+    image: rabbitmq:4.2-management-alpine
+    ports:
+      - "127.0.0.1:5672:5672" # AMQP, this computer only (the tests use it)
+      - "127.0.0.1:15672:15672" # the web UI
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      start_period: 20s
+      retries: 5
+
+  # Moves events from the outbox table to RabbitMQ (polling, FOR UPDATE SKIP LOCKED).
+  # Same image as the app. After changing its code: docker compose restart outbox-relay
+  outbox-relay:
+    build: .
+    command: python -m app.messaging.outbox_relay
+    # No HTTP port, so the image's /health/live check can't apply. A crash ends the
+    # process and Docker restarts it (restart: unless-stopped); RabbitMQ re-delivers
+    # every message it had not acknowledged
+    healthcheck:
+      disable: true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: [*app-environment, *preview-environment]
+    volumes:
+      - ./app:/app/app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully # the outbox table must exist
+      rabbitmq:
+        condition: service_healthy # its only job is talking to RabbitMQ
+    restart: unless-stopped
+
+  # Takes preview.requested messages, asks the Preview Service, saves the preview
+  preview-worker:
+    build: .
+    command: python -m app.messaging.preview_worker
+    # No HTTP port, so the image's /health/live check can't apply. A crash ends the
+    # process and Docker restarts it (restart: unless-stopped); RabbitMQ re-delivers
+    # every message it had not acknowledged
+    healthcheck:
+      disable: true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: [*app-environment, *preview-environment]
+    volumes:
+      - ./app:/app/app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
 
   # Service discovery: a phone book of healthy service instances (Module 9).
   # Dev mode: one node, everything in memory, web UI at http://localhost:8500
