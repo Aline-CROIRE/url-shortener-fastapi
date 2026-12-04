@@ -9,6 +9,7 @@ from app.core.config import get_settings
 from app.db.errors import is_foreign_key_violation
 from app.repositories.idempotency import IdempotencyKeyRepository
 from app.repositories.url import URLRepository
+from app.repositories.url_events import UrlEventRepository
 from app.services.clicks import ClickEvent, click_statements
 from app.services.idempotency import IDEMPOTENCY_KEY_TTL
 from app.worker.cache import clear_cached_redirects, get_redis
@@ -93,7 +94,10 @@ def archive_expired_urls_task() -> int:
     now = datetime.now(UTC)
     # ONE bulk UPDATE ... RETURNING short_code, committed at the end of the block
     with get_session_factory().begin() as session:
-        short_codes = list(session.scalars(URLRepository.archive_expired_statement(now)))
+        archived = session.execute(URLRepository.archive_expired_statement(now)).all()
+        short_codes = [row.short_code for row in archived]
+        if archived:  # the history: one url.archived event each, same transaction
+            session.execute(UrlEventRepository.archived_statement([row.id for row in archived]))
     # AFTER the commit: their cached redirects must go (they are no longer live)
     clear_cached_redirects(get_redis(), short_codes)
     URLS_ARCHIVED.inc(len(short_codes))

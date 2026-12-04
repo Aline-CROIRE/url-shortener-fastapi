@@ -1,7 +1,7 @@
 """Input and output schemas for short URLs."""
 
 from datetime import UTC, datetime
-from typing import Annotated, Self
+from typing import Annotated, Any, Self
 
 from pydantic import (
     AfterValidator,
@@ -204,6 +204,46 @@ class URLRead(ORMModel):
             raise ValueError("URLRead needs context={'base_url': ...} to build short_url")
         self.short_url = f"{base_url.rstrip('/')}/{self.short_code}"
         return self
+
+
+class URLEventRead(ORMModel):
+    """One line of a URL's history (an event)."""
+
+    version: int = Field(description="1 for the first event, +1 for each change")
+    event_type: str = Field(
+        description="url.created, url.imported, url.updated, url.archived or url.deleted"
+    )
+    data: dict[str, Any] = Field(description="What changed (a full snapshot for created)")
+    actor_id: int | None = Field(description="Who did it; null = the system (nightly archive)")
+    occurred_at: datetime
+
+
+class URLReplayedState(ORMModel):
+    """The URL as rebuilt by replaying its events, oldest first."""
+
+    short_code: str
+    original_url: str
+    custom_alias: str | None
+    expires_at: str | None
+    is_active: bool
+    title: str | None
+    description: str | None
+    tags: list[str]
+    deleted: bool
+    version: int
+
+
+class URLHistory(BaseModel):
+    """GET /api/v1/urls/{short_code}/history/: the event log of one URL (event sourcing)."""
+
+    short_code: str
+    events: list[URLEventRead]
+    state: URLReplayedState | None = Field(
+        description="replay(events); null for a URL made before the history existed"
+    )
+    matches_current: bool = Field(
+        description="True if the replayed state equals the URL as stored now"
+    )
 
 
 class URLPage(BaseModel):

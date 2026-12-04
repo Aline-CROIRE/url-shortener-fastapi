@@ -36,9 +36,25 @@ from app.repositories import (
 )
 from app.repositories.outbox import OutboxRepository
 from app.repositories.url import URLFilters, URLSort, utc_now
-from app.schemas.url import URLCreate, URLUpdate
+from app.repositories.url_events import UrlEventRepository
+from app.schemas.url import (
+    URLCreate,
+    URLEventRead,
+    URLHistory,
+    URLReplayedState,
+    URLUpdate,
+)
 from app.services.idempotency import IDEMPOTENCY_KEY_TTL, request_fingerprint
 from app.services.pagination import decode_cursor, encode_cursor
+from app.services.url_events import (
+    URL_CREATED,
+    URL_DELETED,
+    URL_UPDATED,
+    differences,
+    replay,
+    snapshot,
+)
+from app.services.url_events import changes as url_changes
 from app.utils.codes import generate_code
 
 MAX_CODE_ATTEMPTS = 5
@@ -93,6 +109,8 @@ class URLService:
         # of calling the Preview Service while the user waits
         self._queue_previews = queue_previews
         self._outbox = OutboxRepository(session)
+        # Event sourcing (Phase 11): every change also appends to the URL's history
+        self._events = UrlEventRepository(session)
 
     def _refuse_own_links(self, original_url: str) -> None:
         """Refuse an original URL that points back to this shortener.
@@ -221,6 +239,8 @@ class URLService:
                         await self._idempotency.add(owner_id, idempotency_key, fingerprint, url.id)
                     if self._queue_previews:  # the outbox: saved exactly when the URL is
                         await self._outbox.add(PREVIEW_REQUESTED, self._preview_job(url))
+                    # History, version 1: everything the URL starts with
+                    await self._events.append(url.id, URL_CREATED, snapshot(url), owner_id)
             except IntegrityError as exc:  # the block already ROLLED BACK
                 if unique_violation_constraint(exc) not in SHORT_CODE_CONSTRAINTS:
                     raise
@@ -341,6 +361,27 @@ class URLService:
         url = await self._urls.get_visible(short_code)
         return self._check_access(url, short_code, actor_id, is_admin)
 
+    async def history(
+        self, short_code: str, actor_id: int, *, is_admin: bool = False
+    ) -> URLHistory:
+        """Return the URL's event log, the state replayed from it, and whether they agree.
+
+        Raises:
+            UrlNotFoundError: If the URL does not exist or is deleted.
+            ForbiddenError: If it is someone else's and the caller is not an Admin.
+        """
+        url = self._check_access(
+            await self._urls.get_visible(short_code), short_code, actor_id, is_admin
+        )
+        events = await self._events.for_url(url.id)
+        state = replay(events)
+        return URLHistory(
+            short_code=short_code,
+            events=[URLEventRead.model_validate(event) for event in events],
+            state=URLReplayedState.model_validate(state) if state else None,
+            matches_current=state is not None and not differences(state, url),
+        )
+
     @staticmethod
     def _comes_back_to_life(url: URL, changes: dict[str, Any]) -> bool:
         """Return True if the changes turn a URL that is not live into a live one.
@@ -400,6 +441,8 @@ class URLService:
             if changes or new_tags is not None:
                 # Also when only the tags changed: the URL did change
                 url.updated_at = func.now()
+                sent = {**changes, **({"tags": new_tags} if new_tags is not None else {})}
+                await self._events.append(url.id, URL_UPDATED, url_changes(sent), actor_id)
             await self._session.flush()
         # AFTER the commit: invalidating earlier would let another request re-cache
         # the old version before our change is saved
@@ -421,4 +464,5 @@ class URLService:
             found = await self._urls.get_visible(short_code, for_update=True)
             url = self._check_access(found, short_code, actor_id, is_admin)
             url.deleted_at = func.now()
+            await self._events.append(url.id, URL_DELETED, {}, actor_id)
         await self._cache.invalidate(short_code)  # after the commit (see update)

@@ -25,7 +25,7 @@ from app.models import URL
 from app.models.tag import TAG_NAME_MAX_LENGTH
 from app.repositories.url import MAX_LIMIT, URLFilters, URLSort
 from app.schemas.base import refuse_nul
-from app.schemas.url import URLCreate, URLPage, URLRead, URLUpdate
+from app.schemas.url import URLCreate, URLHistory, URLPage, URLRead, URLUpdate
 from app.services.idempotency import (
     IDEMPOTENCY_HEADER,
     IDEMPOTENCY_KEY_PATTERN,
@@ -178,6 +178,27 @@ async def get_url(
     """Get one of your short URLs."""
     url = await service.get(short_code, user.id, is_admin=is_admin(user))
     return to_url_read(url, settings)
+
+
+@router.get("/{short_code}/history", include_in_schema=False)
+@router.get(
+    "/{short_code}/history/",
+    summary="The change history of one of your short URLs (event sourcing)",
+    description=(
+        "Every change, oldest first: created, updated (only the fields that changed), "
+        "archived by the nightly job, deleted; with who did it and when. `state` is the "
+        "URL rebuilt by replaying these events; `matches_current` says whether it equals "
+        "the URL as stored. A preview filling empty fields is not a change and not listed."
+    ),
+    responses={**UNAUTHORIZED, **FORBIDDEN, **NOT_FOUND, **VALIDATION_ERROR, **INTERNAL_ERROR},
+)
+async def get_url_history(
+    short_code: ShortCodePath,
+    service: URLReadServiceDep,
+    user: CurrentUser,
+) -> URLHistory:
+    """Return the event log of one of your short URLs."""
+    return await service.history(short_code, user.id, is_admin=is_admin(user))
 
 
 @router.put("/{short_code}", include_in_schema=False)
