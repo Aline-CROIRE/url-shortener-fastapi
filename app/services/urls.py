@@ -15,6 +15,7 @@ from app.core.exceptions import (
     AliasTakenError,
     ForbiddenError,
     FreeTierLimitError,
+    IdempotencyKeyReusedError,
     InsufficientTierError,
     InvalidCursorError,
     InvalidTokenError,
@@ -24,9 +25,15 @@ from app.core.exceptions import (
 )
 from app.db.errors import unique_violation_constraint
 from app.models import URL, User, UserTier
-from app.repositories import TagRepository, URLRepository, UserRepository
+from app.repositories import (
+    IdempotencyKeyRepository,
+    TagRepository,
+    URLRepository,
+    UserRepository,
+)
 from app.repositories.url import URLFilters, URLSort, utc_now
 from app.schemas.url import URLCreate, URLUpdate
+from app.services.idempotency import IDEMPOTENCY_KEY_TTL, request_fingerprint
 from app.services.pagination import decode_cursor, encode_cursor
 from app.utils.codes import generate_code
 
@@ -62,6 +69,7 @@ class URLService:
         cache: RedirectCache | None = None,
         own_hosts: frozenset[str] = frozenset(),
         previews: PreviewClient | None = None,
+        idempotency: IdempotencyKeyRepository | None = None,
     ) -> None:
         """Keep the session, repositories and cache (no cache -> a cache that stores nothing)."""
         # own_hosts: every host name of this shortener (BASE_URL's host + OWN_HOSTS,
@@ -74,6 +82,8 @@ class URLService:
         self._own_hosts = own_hosts
         # None = PREVIEW_MODE=off: new URLs get no preview (preview_status stays NULL)
         self._previews = previews
+        # Same session = same transaction as the URL it protects
+        self._idempotency = idempotency or IdempotencyKeyRepository(session)
 
     def _refuse_own_links(self, original_url: str) -> None:
         """Refuse an original URL that points back to this shortener.
@@ -135,7 +145,23 @@ class URLService:
             raise FreeTierLimitError(FREE_URL_LIMIT)
 
     async def create(self, data: URLCreate, owner_id: int) -> URL:
-        """Save the URL and its tags together.
+        """Save the URL and its tags together (see create_once for the rules)."""
+        url, _ = await self.create_once(data, owner_id, idempotency_key=None)
+        return url
+
+    async def create_once(
+        self, data: URLCreate, owner_id: int, idempotency_key: str | None
+    ) -> tuple[URL, bool]:
+        """Save the URL and its tags together; with a key, at most once per key.
+
+        Returns (url, replayed). replayed=True: this user already sent this request
+        with this key (within 24 h), and we give back the URL it created instead of
+        making a second one.
+
+        The key is checked under the owner's row lock and stored in the SAME
+        transaction as the URL, so two requests with one key can't both create, and
+        a crash can never leave a URL without its key (or a key without its URL).
+        A request that fails stores nothing: the key may be used again.
 
         A chosen alias becomes the short code. No "does this code exist?" check
         first: the unique constraint is the real guard (also when two requests
@@ -152,14 +178,22 @@ class URLService:
             RedirectLoopError: If the original URL points back to this shortener.
             ShortCodeGenerationError: If no free random code was found after
                 MAX_CODE_ATTEMPTS tries.
+            IdempotencyKeyReusedError: The key was used for a different request (422).
         """
         self._refuse_own_links(str(data.original_url))
+        fingerprint = request_fingerprint(data)
         attempts = 1 if data.custom_alias else MAX_CODE_ATTEMPTS
         for _ in range(attempts):
             short_code = data.custom_alias or generate_code()
             try:
                 async with self._session.begin():
                     owner = await self._lock_owner(owner_id)  # waits for the user's other writes
+                    if idempotency_key is not None:
+                        # BEFORE the tier rules: a replay is the earlier answer, even if
+                        # the owner has reached the Free limit since then
+                        earlier = await self._earlier_result(owner_id, idempotency_key, fingerprint)
+                        if earlier is not None:
+                            return earlier, True
                     if data.custom_alias and not owner.is_premium:
                         raise InsufficientTierError(ALIAS_NEEDS_PREMIUM)
                     await self._check_free_limit(owner)
@@ -172,6 +206,8 @@ class URLService:
                         tags=await self._tags.get_or_create_many(data.tags),
                     )
                     await self._urls.add(url)  # INSERT url + url_tags rows
+                    if idempotency_key is not None:  # same transaction: both or neither
+                        await self._idempotency.add(owner_id, idempotency_key, fingerprint, url.id)
             except IntegrityError as exc:  # the block already ROLLED BACK
                 if unique_violation_constraint(exc) not in SHORT_CODE_CONSTRAINTS:
                     raise
@@ -181,8 +217,27 @@ class URLService:
             # The block ended normally: COMMITTED. Only now, with the row lock and the
             # transaction released, do we wait on the network for the preview.
             await self._attach_preview(url)
-            return url
+            return url, False
         raise ShortCodeGenerationError()
+
+    async def _earlier_result(self, owner_id: int, key: str, fingerprint: str) -> URL | None:
+        """Return the URL this key already created, or None if the key is new (or expired).
+
+        Raises:
+            IdempotencyKeyReusedError: The key belongs to a different request.
+        """
+        record = await self._idempotency.get(owner_id, key)
+        if record is None:
+            return None
+        if record.created_at <= utc_now() - IDEMPOTENCY_KEY_TTL:
+            await self._idempotency.remove(record)  # too old: a new request after all
+            return None
+        if record.request_hash != fingerprint:
+            raise IdempotencyKeyReusedError()
+        url = await self._urls.get_with_tags(record.url_id)
+        if url is None:  # cannot happen (deleting the URL deletes its key): start fresh
+            await self._idempotency.remove(record)
+        return url
 
     async def _attach_preview(self, url: URL) -> None:
         """Ask the Preview Service for the page's preview and store it (PREVIEW_MODE=sync).

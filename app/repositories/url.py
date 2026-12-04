@@ -172,6 +172,12 @@ class URLRepository:
         """Return the URL with this id, or None."""
         return await self._session.get(URL, url_id)
 
+    async def get_with_tags(self, url_id: int) -> URL | None:
+        """Return the URL with this id (deleted ones too), with owner and tags loaded."""
+        return await self._session.scalar(
+            select(URL).where(URL.id == url_id).options(*WITH_OWNER_AND_TAGS)
+        )
+
     async def get_by_short_code(self, short_code: str) -> URL | None:
         """Return the URL with this short code (deleted ones too), or None."""
         return await self._session.scalar(select(URL).where(URL.short_code == short_code))

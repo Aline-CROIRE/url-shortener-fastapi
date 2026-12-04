@@ -47,6 +47,11 @@ def create_celery_app(broker_url: str) -> Celery:
                 # Every night at 02:00 UTC: few visitors, and it runs once a day
                 "schedule": crontab(hour=2, minute=0),
             },
+            "purge-idempotency-keys": {
+                "task": "idempotency.purge_expired",
+                # Half an hour after the archive: the two never compete
+                "schedule": crontab(hour=2, minute=30),
+            },
         },
     )
     return celery

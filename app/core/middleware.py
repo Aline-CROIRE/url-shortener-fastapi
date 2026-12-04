@@ -217,9 +217,11 @@ class SecurityHeadersMiddleware:
 # CORS: what a browser page from an allowed origin may send and read.
 # Only the methods and headers our API really uses (a short list = less to abuse).
 CORS_METHODS = ["GET", "POST", "PUT", "DELETE"]
-CORS_REQUEST_HEADERS = ["Authorization", "Content-Type", REQUEST_ID_HEADER]
-# Our own response headers that JavaScript may read (all others stay hidden)
-CORS_EXPOSED_HEADERS = [REQUEST_ID_HEADER, "Retry-After"]
+# Idempotency-Key: a browser may send it with POST /api/v1/urls (Module 9, Phase 9)
+CORS_REQUEST_HEADERS = ["Authorization", "Content-Type", REQUEST_ID_HEADER, "Idempotency-Key"]
+# Our own response headers that JavaScript may read (all others stay hidden).
+# Idempotent-Replayed: "this is the earlier answer to your repeated request"
+CORS_EXPOSED_HEADERS = [REQUEST_ID_HEADER, "Retry-After", "Idempotent-Replayed"]
 # How long (seconds) a browser may reuse a preflight answer before asking again
 CORS_MAX_AGE = 600
 

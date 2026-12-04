@@ -84,6 +84,21 @@ class AliasTakenError(ConflictError):
         )
 
 
+class IdempotencyKeyReusedError(AppError):
+    """The Idempotency-Key was already used for a DIFFERENT request (422).
+
+    A client bug: one key must stand for one request. Answering with the first
+    request's result would hide the bug; creating a new URL would break the promise.
+    """
+
+    status_code = 422
+    code = "idempotency_key_reused"
+    message = (
+        "This Idempotency-Key was already used for a different request. "
+        "Use a new key for a new request."
+    )
+
+
 class RedirectLoopError(AppError):
     """The original URL points back to this shortener, so it would loop (422)."""
 

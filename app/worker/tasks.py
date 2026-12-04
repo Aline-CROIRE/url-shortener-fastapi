@@ -6,8 +6,10 @@ from datetime import UTC, datetime
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 
 from app.db.errors import is_foreign_key_violation
+from app.repositories.idempotency import IdempotencyKeyRepository
 from app.repositories.url import URLRepository
 from app.services.clicks import ClickEvent, click_statements
+from app.services.idempotency import IDEMPOTENCY_KEY_TTL
 from app.worker.cache import clear_cached_redirects, get_redis
 from app.worker.celery_app import celery_app
 from app.worker.db import get_session_factory
@@ -92,3 +94,27 @@ def archive_expired_urls_task() -> int:
     URLS_ARCHIVED.inc(len(short_codes))
     logger.info("Archived %d expired URLs", len(short_codes))
     return len(short_codes)
+
+
+@celery_app.task(
+    name="idempotency.purge_expired",
+    autoretry_for=RETRYABLE_DB_ERRORS,
+    max_retries=3,
+    retry_backoff=True,
+    retry_jitter=True,
+)
+def purge_idempotency_keys_task() -> int:
+    """Delete idempotency keys older than 24 hours; run every night by Celery beat.
+
+    An expired key is ignored anyway (the next request with it starts fresh); this
+    only keeps the table small. Safe to run twice.
+
+    Returns:
+        How many keys were deleted.
+    """
+    before = datetime.now(UTC) - IDEMPOTENCY_KEY_TTL
+    with get_session_factory().begin() as session:  # ONE bulk DELETE, then commit
+        deleted = session.execute(IdempotencyKeyRepository.delete_expired_statement(before))
+    count: int = deleted.rowcount  # type: ignore[attr-defined]
+    logger.info("Deleted %d expired idempotency keys", count)
+    return count

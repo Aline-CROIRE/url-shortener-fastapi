@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Query, Request, Response, status
+from fastapi import APIRouter, Body, Header, Query, Request, Response, status
 from pydantic import AfterValidator
 
 from app.api.auth import CurrentUser
@@ -26,6 +26,11 @@ from app.models.tag import TAG_NAME_MAX_LENGTH
 from app.repositories.url import MAX_LIMIT, URLFilters, URLSort
 from app.schemas.base import refuse_nul
 from app.schemas.url import URLCreate, URLPage, URLRead, URLUpdate
+from app.services.idempotency import (
+    IDEMPOTENCY_HEADER,
+    IDEMPOTENCY_KEY_PATTERN,
+    REPLAYED_HEADER,
+)
 
 router = APIRouter(prefix="/urls", tags=["URLs"])
 
@@ -85,13 +90,30 @@ def to_url_read(url: URL, settings: Settings) -> URLRead:
 @limiter.shared_limit(create_url_rate_limit, scope="create_url", key_func=user_rate_limit_key)
 async def create_url(
     request: Request,  # slowapi reads the user id stored on it
+    response: Response,
     payload: Annotated[URLCreate, Body(openapi_examples=CREATE_EXAMPLES)],
     service: URLServiceDep,
     user: CurrentUser,
     settings: SettingsDep,
+    idempotency_key: Annotated[
+        str | None,
+        Header(
+            alias=IDEMPOTENCY_HEADER,
+            pattern=IDEMPOTENCY_KEY_PATTERN,
+            description=(
+                "Optional. A unique value per request (a UUID). Send the SAME request again "
+                "with the SAME key (e.g. after a timeout) and you get the same URL back, "
+                "never a second one; the answer then has `Idempotent-Replayed: true`. "
+                "Remembered for 24 hours. The same key with a different body gives 422."
+            ),
+        ),
+    ] = None,
 ) -> URLRead:
-    """Create a short URL."""
-    url = await service.create(payload, user.id)  # the owner always comes from the token
+    """Create a short URL (at most once per Idempotency-Key)."""
+    # The owner always comes from the token
+    url, replayed = await service.create_once(payload, user.id, idempotency_key)
+    if replayed:
+        response.headers[REPLAYED_HEADER] = "true"
     return to_url_read(url, settings)
 
 
