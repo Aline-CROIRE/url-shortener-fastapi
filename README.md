@@ -228,6 +228,8 @@ flowchart LR
   **analytics-consumer** (group `analytics-read-model`) counts each event once into
   `url_click_totals` and `url_daily_clicks`. `GET /api/v1/analytics/{code}/daily/` reads only
   those tables: fast at any size, a moment behind the clicks (eventual consistency).
+- **Sync vs async:** which interaction uses HTTP, RabbitMQ or Kafka, and why, with the numbers
+  we measured: [docs/sync-vs-async.md](docs/sync-vs-async.md).
 - **URL history (event sourcing, ADR 0011):** every change to a URL (created, updated, archived by
   the nightly job, deleted) is appended to `url_events` in the same transaction, numbered per URL;
   a trigger makes the table append-only. `python -m app.scripts.rebuild_urls` replays each URL's

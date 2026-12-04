@@ -808,3 +808,33 @@ and the bank can recompute the balance (the rebuild script).
 6. What does `replay()` do with an event type it doesn't know, and why?
 7. Someone ran `UPDATE urls SET original_url = …` by hand. How do you find and fix it?
 8. Why are a preview's title/description and `click_count` NOT in the history?
+
+## Phase 12: Sync vs async (R12)
+
+**Goal.** Explain, with our own measurements, when to call another service and wait,
+and when to hand work over and move on.
+
+**Decision (Aline):** the comparison document only, no gRPC stretch.
+
+**Story.** Ordering food. At a counter (sync) you wait until your plate is ready;
+if the kitchen is slow, you're slow. With a buzzer (async) you get a receipt at once,
+sit down, and the food comes when it's ready; if the oven breaks, the order waits
+instead of being lost. A buzzer needs more machinery, and you don't have your food
+the moment you pay.
+
+**What changed:** `docs/sync-vs-async.md` (new), a README link, these notes.
+
+**Key numbers (measured)**
+
+- Sync preview: 0.8–1.8 s per create when everything works; 3.1 s when the Preview Service is down (1.1 s with the connect timeout, 0.09 s once the breaker is open).
+- Async preview: 0.14–0.52 s per create, always; the preview follows ~4 s later, or after an outage (32 s).
+- CQRS read model: ~3 s behind; two primary-key lookups instead of `COUNT … GROUP BY`.
+
+**Questions for the learning session**
+
+1. What is the difference between synchronous and asynchronous communication? Give one example of each from our system.
+2. Why is the redirect synchronous and the preview asynchronous?
+3. What is the difference between a job queue (RabbitMQ) and an event log (Kafka)?
+4. What does "eventual consistency" cost the user in our analytics, and what does it buy?
+5. Why does every asynchronous receiver need to be idempotent?
+6. What is gRPC, and why didn't we use it here? When would we?
