@@ -549,3 +549,62 @@ no proxy headers (`--no-proxy-headers`): it is the edge.
 6. How could `/api/%2e%2e/metrics` reach `/metrics`, and how does the gateway stop it?
 7. Why must the gateway not follow redirects?
 8. Why count the body bytes instead of trusting `Content-Length`?
+
+## Phase 9a: Idempotency keys (R11)
+
+**Goal.** A client can safely send `POST /api/v1/urls` again after a lost answer, and
+never get a second link.
+
+**Story.** A cloakroom ticket. You hand in your coat and get ticket 17. If you're not
+sure the attendant heard you, you can say "ticket 17" again: you get the SAME coat
+back, not a second hook with a second coat. If you say "ticket 17" but hand over a
+different coat, the attendant refuses: that ticket is taken. Tickets are thrown
+away at the end of the day (24 hours).
+
+**The rules**
+
+| Request | Answer |
+|---|---|
+| No `Idempotency-Key` | Exactly as before |
+| New key | `201`, the URL is created and the key remembered |
+| Same key + same body (within 24 h) | `201`, the SAME URL, `Idempotent-Replayed: true` |
+| Same key + different body | `422 idempotency_key_reused` |
+| Request failed (`409` alias taken...) | Nothing stored: the key can be used again |
+
+**Why it is safe (the key design choice).** The key is checked AFTER locking the
+owner's row (`SELECT ... FOR UPDATE`, the same lock as the Free limit), and stored in
+the SAME transaction as the URL. Two requests with one key run one after the other:
+the second finds the key. A crash leaves either URL + key, or neither: no stuck
+"in progress" state. The primary key `(owner_id, key)` is the last guard.
+
+**What changed**
+
+| File | Change |
+|---|---|
+| `app/models/idempotency_key.py` (new) + migration `7b3d9e2a4c11` | Table `idempotency_keys`: `(owner_id, key)` primary key, `request_hash`, `url_id`, `created_at` (indexed) |
+| `app/services/idempotency.py` (new) | `request_fingerprint()` (sha256 of the sorted, validated body), the 24 h TTL, header names |
+| `app/repositories/idempotency.py` (new) | get / add / remove; the nightly DELETE statement |
+| `app/services/urls.py` | `create_once()` returns `(url, replayed)`; `_earlier_result()`; `create()` unchanged for other callers |
+| `app/api/routes/urls.py` | `Idempotency-Key` header (pattern checked, in Swagger); `Idempotent-Replayed: true` on a replay |
+| `app/core/exceptions.py` | `IdempotencyKeyReusedError` (422) |
+| `app/core/middleware.py` | CORS allows `Idempotency-Key`, exposes `Idempotent-Replayed` |
+| `app/worker/tasks.py`, `celery_app.py` | `purge_idempotency_keys_task`, every night at 02:30 UTC |
+| Docs | ADR 0008, README endpoint row, frontend guide (`crypto.randomUUID()` per click) |
+
+**Key ideas for the review**
+
+- **Idempotent:** doing it twice = doing it once. `GET`, `PUT`, `DELETE` already are; `POST` (create) is not, until a key makes it so.
+- **At-least-once:** networks and message queues may deliver twice; the receiver must make a duplicate harmless.
+- **Atomic:** the URL and its key are one unit of work (one transaction).
+- **Scope per user:** a key is only meaningful together with who sent it.
+
+**Questions for the learning session**
+
+1. Why is `POST /api/v1/urls` not idempotent, but `PUT` and `DELETE` are?
+2. A client gets a timeout after creating a URL. Without a key, what can go wrong if it retries? If it doesn't?
+3. Why is the key stored in the same transaction as the URL, not in a separate "in progress" step?
+4. What stops two requests with the same key, sent at the same moment, from creating two URLs?
+5. Why does the same key with a different body give `422` instead of the first URL?
+6. Why is the fingerprint taken from the validated body and not from the raw bytes?
+7. Why does a failed request store nothing?
+8. Why are keys per user, and why only 24 hours?

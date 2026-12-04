@@ -330,7 +330,7 @@ erDiagram
 | `POST` | `/api/v1/auth/logout/` | End this device's session (its refresh token in the body; its access token, if sent, is revoked at once) | Anyone with a refresh token (30/minute per IP) |
 | `POST` | `/api/v1/auth/logout-all/` | End every session of the account at once | Logged in |
 | `GET` | `/api/v1/auth/me/` | The logged-in user | Logged in |
-| `POST` | `/api/v1/urls/` | Create a short URL | Logged in (30/minute per user) |
+| `POST` | `/api/v1/urls/` | Create a short URL. Optional `Idempotency-Key` header: the same request sent again with the same key returns the same URL (`Idempotent-Replayed: true`), never a second one; kept 24 h ([ADR 0008](docs/adr/0008-idempotency-keys.md)) | Logged in (30/minute per user) |
 | `GET` | `/api/v1/urls/` | List your URLs (pages, filters, sort) | Logged in: only your own |
 | `GET` | `/api/v1/urls/{short_code}/` | URL details | Owner or Admin |
 | `PUT` | `/api/v1/urls/{short_code}/` | Update a URL | Owner or Admin |

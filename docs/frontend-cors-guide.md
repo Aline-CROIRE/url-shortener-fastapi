@@ -82,7 +82,7 @@ Then the browser sends the real `POST`. The real response carries:
 
 ```http
 Access-Control-Allow-Origin: http://localhost:5173
-Access-Control-Expose-Headers: X-Request-ID, Retry-After
+Access-Control-Expose-Headers: X-Request-ID, Retry-After, Idempotent-Replayed
 Vary: Origin
 ```
 
@@ -90,10 +90,10 @@ Vary: Origin
 |---|---|
 | `Access-Control-Allow-Origin` | Which origin may read this answer. Exactly yours, or missing (= blocked) |
 | `Access-Control-Allow-Methods` | HTTP methods allowed cross-site: `GET, POST, PUT, DELETE` |
-| `Access-Control-Allow-Headers` | Request headers the page may send: `Authorization`, `Content-Type`, `X-Request-ID` |
+| `Access-Control-Allow-Headers` | Request headers the page may send: `Authorization`, `Content-Type`, `X-Request-ID`, `Idempotency-Key` |
 | `Access-Control-Allow-Credentials` | `true` only if cookies may be sent. **Not sent by us** (credentials are off) |
 | `Access-Control-Max-Age` | Seconds the browser may reuse the preflight answer (600 = 10 minutes) |
-| `Access-Control-Expose-Headers` | Our response headers JavaScript may read: `X-Request-ID` (for bug reports), `Retry-After` (after a 429) |
+| `Access-Control-Expose-Headers` | Our response headers JavaScript may read: `X-Request-ID` (for bug reports), `Retry-After` (after a 429), `Idempotent-Replayed` (a repeated create got the earlier answer) |
 | `Vary: Origin` | Tells caches the answer depends on the `Origin` header |
 
 A disallowed origin gets `400` on the preflight and no `Access-Control-Allow-Origin`
@@ -164,10 +164,12 @@ async function authorizedFetch(path, options = {}) {
 }
 
 // 4. Create a short URL
-export async function createShortUrl(originalUrl) {
+// One key per click of "Shorten", made BEFORE the first try and reused by every
+// retry: if the answer was lost, the retry gets the same URL, never a second one
+export async function createShortUrl(originalUrl, idempotencyKey = crypto.randomUUID()) {
   const response = await authorizedFetch("/urls/", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
     body: JSON.stringify({ original_url: originalUrl }),
   });
   if (!response.ok) {
@@ -219,6 +221,6 @@ Notes:
 | What you see | Likely cause |
 |---|---|
 | "No 'Access-Control-Allow-Origin' header" | Your page's origin is not in `CORS_ALLOWED_ORIGINS` (check the port, and `http` vs `https`) |
-| Preflight fails with `400` | The method or a request header is not allowed (we allow `GET, POST, PUT, DELETE` and `Authorization, Content-Type, X-Request-ID`) |
+| Preflight fails with `400` | The method or a request header is not allowed (we allow `GET, POST, PUT, DELETE` and `Authorization, Content-Type, X-Request-ID, Idempotency-Key`) |
 | `response.headers.get("X-Request-ID")` is `null` | The response came from somewhere else (a proxy or the browser cache) |
 | It works in curl/Postman but not in the browser | That is CORS: only browsers check it |

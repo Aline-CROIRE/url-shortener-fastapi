@@ -14,6 +14,7 @@ and the old one's status becomes "Superseded by ADR-XXXX".
 | [0005](0005-circuit-breakers-in-redis.md) | Hand-written circuit breakers (service + per website), state in Redis, fail open | Accepted |
 | [0006](0006-service-discovery-with-consul.md) | Service discovery with Consul's HTTP API: self-registration + health checks, client-side load balancing, cached lookups with a fallback | Accepted |
 | [0007](0007-api-gateway.md) | Our own FastAPI gateway as the one public entry; `/api/v1/preview` and `/metrics` stay internal | Accepted |
+| [0008](0008-idempotency-keys.md) | `Idempotency-Key` on URL creation: key stored in the same transaction as the URL, replay returns the URL, 24 h | Accepted |
 
 ## Template
 
