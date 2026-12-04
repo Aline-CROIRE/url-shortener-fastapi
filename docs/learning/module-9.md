@@ -608,3 +608,88 @@ the second finds the key. A crash leaves either URL + key, or neither: no stuck
 6. Why is the fingerprint taken from the validated body and not from the raw bytes?
 7. Why does a failed request store nothing?
 8. Why are keys per user, and why only 24 hours?
+
+## Phase 9b: Async previews with an outbox, RabbitMQ and a dead-letter queue (R11)
+
+**Goal.** Creating a URL never waits for a website again, and a preview request is
+never lost, even when RabbitMQ or the Preview Service is down.
+
+**Story.** A restaurant. The waiter (the API) takes your order and writes it on the
+order pad AT THE SAME MOMENT as the bill (the outbox: one transaction). You get your
+receipt at once ("pending"). A runner (the relay) checks the order pad every second
+and carries new orders to the kitchen's ticket rail (RabbitMQ). A cook (the worker)
+takes one ticket at a time. If the oven is broken (Preview Service down), the ticket
+goes on the "come back in 10 minutes" hook (the retry queue). After 5 tries, or if
+the ticket is unreadable, it goes in the manager's tray (the dead-letter queue): never
+in the bin. And if the same ticket shows up twice, the cook sees the dish is already
+served (status no longer "pending") and does nothing.
+
+**Decision (Aline):** the relay POLLS every second with `FOR UPDATE SKIP LOCKED`
+(not `LISTEN/NOTIFY`).
+
+**The flow**
+
+1. `POST /api/v1/urls` → ONE transaction: INSERT the URL (`preview_status = pending`) + INSERT a `preview.requested` event into `outbox_events` → `201` in ~0.1–0.5 s.
+2. Relay (every 1 s): `SELECT … FOR UPDATE SKIP LOCKED` → publish each (RabbitMQ confirms) → `DELETE` → commit.
+3. RabbitMQ: exchange `url_shortener.events` → queue `preview.requests`.
+4. Worker: Preview Service (retries, breakers, Consul) → `UPDATE … WHERE preview_status = 'pending'` → ack.
+   - Service down / breaker open → copy to `preview.requests.retry` (waits 10 s, comes back), up to 5 tries.
+   - Broken message, or 5th failed try → reject → `preview.requests.dead`.
+
+**Proved for real (Docker, through the gateway)**
+
+- Normal: `201` in 0.52 s with `pending`; 3.9 s later `ok`, "Welcome to Python.org"; outbox empty, queues empty.
+- One trace id (`demo-async-1`) in the gateway, app, worker and Preview Service logs.
+- Preview Service stopped: `201` in 0.14 s; worker tries 1, 2, 3 "service unavailable" (10 s apart); service back → try 4 `ok` (32 s).
+- A broken message → straight to `preview.requests.dead`.
+- A real bug a test found: with aio-pika 10, `mandatory=True` alone does NOT make an unroutable message an error (only a log line), so the relay would have deleted an event that reached no queue. Fix: the channel is opened with `on_return_raises=True`.
+
+**What changed**
+
+| File | Change |
+|---|---|
+| `app/models/outbox_event.py` + migration `bacb54203efa` | Table `outbox_events` |
+| `app/repositories/outbox.py` | `add()`, `claim_statement()` (FOR UPDATE SKIP LOCKED), `delete_statement()` |
+| `app/messaging/events.py` | The `preview.requested` contract (`PreviewRequested`) |
+| `app/messaging/rabbit.py` | `Topology` (names), `declare_topology()`, `open_publisher_channel()`, `RabbitPublisher` |
+| `app/messaging/outbox_relay.py` | `relay_once()`, `run_relay()`, the process entry point |
+| `app/messaging/preview_worker.py` | `PreviewJobHandler` (DONE / RETRY / DEAD), `process_message()` (ack / retry copy / reject), `retry_sender()`, entry point |
+| `app/clients/factory.py` | One recipe for the preview client stack (API sync mode + worker) |
+| `app/services/urls.py`, `app/api/dependencies.py` | async mode: `pending` + outbox event in the create transaction |
+| `app/repositories/url.py` | `save_preview_statement(only_if_pending=True)` for the worker |
+| `app/core/config.py` | `PREVIEW_MODE=async`, `RABBITMQ_URL` (a secret), relay and worker settings |
+| `requirements.txt` | `aio-pika` 10.2.3 + its dependencies |
+| Compose (dev/prod), CI | `rabbitmq` 4.2, `outbox-relay`, `preview-worker`; CI runs a RabbitMQ service |
+| Docs | ADR 0009, README diagram + settings |
+
+**Key ideas for the review**
+
+- **Dual-write problem:** two systems can't be written "at the same time"; a crash in between loses or invents events.
+- **Transactional outbox:** the event is data in the SAME database transaction; a relay publishes it later.
+- **At-least-once delivery** + **idempotent consumer** = effectively once.
+- **SKIP LOCKED:** several relays (or workers) share rows without waiting for each other or taking the same row.
+- **Publisher confirms:** "RabbitMQ has stored it" before we delete it from the outbox.
+- **Dead-letter queue:** nothing is thrown away; poison messages stop looping.
+- **Retry queue with a TTL:** a delayed retry built from plain RabbitMQ features.
+- **Back-pressure:** prefetch 10 = a worker never takes more than it can handle.
+
+**Tradeoffs**
+
+| Choice | Gain | Cost |
+|---|---|---|
+| Async (vs sync) | Fast answers; outages only delay previews | `pending` at first; 3 more processes |
+| Outbox (vs publishing in the request) | No lost or phantom events | A table, a relay, ~1 s delay |
+| Polling (vs LISTEN/NOTIFY) | One mechanism, never misses anything | One small query per second when idle |
+| Delete after publishing | The table stays tiny | No history of sent events (logs only) |
+| Worker in the app's code base | Reuses the client stack and the urls table | Not its own deployable service (it isn't meant to be) |
+
+**Questions for the learning session**
+
+1. What is the dual-write problem? Show how "commit, then publish" can lose an event.
+2. How does the transactional outbox solve it?
+3. What does `FOR UPDATE SKIP LOCKED` do, and why do we need both parts?
+4. Why is delivery "at least once" and not "exactly once"? How does the worker make a duplicate harmless?
+5. Which outcomes are retried, which are final, and which go to the dead-letter queue? Why?
+6. How does the retry queue make a message come back after 10 seconds?
+7. Why must the relay delete an event only after RabbitMQ confirmed it? What bug did a test find?
+8. RabbitMQ is down for 5 minutes. What happens to new URLs, to their previews, and to the outbox?

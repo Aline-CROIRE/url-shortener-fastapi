@@ -107,7 +107,12 @@ Settings are read from environment variables (or `.env`); see [.env.example](.en
 | `CELERY_CONCURRENCY` | `2` | Celery worker processes (counted in the connection math) |
 | `BASE_URL` / `OWN_HOSTS` | `http://localhost:8000` / empty | This shortener's own host names: short links may not point to them |
 | `CORS_ALLOWED_ORIGINS` | empty | Web pages allowed to call the API from a browser, e.g. `http://localhost:5173,https://app.example.com`. Empty = none. See the [frontend CORS guide](docs/frontend-cors-guide.md) |
-| `PREVIEW_MODE` | `off` (Compose: `sync`) | `sync`: creating a URL asks the Preview Service for its title, description and favicon. `off`: no previews |
+| `PREVIEW_MODE` | `off` (Compose: `async`) | `async`: the URL is answered at once with `preview_status: pending`; an outbox event, RabbitMQ and the preview worker fill the title, description and favicon in ([ADR 0009](docs/adr/0009-async-previews-outbox-rabbitmq.md)). `sync`: creating a URL waits for the Preview Service (at most 3 s). `off`: no previews |
+| `RABBITMQ_URL` | empty (Compose: `amqp://…@rabbitmq:5672/`) | RabbitMQ for `async`; used by the outbox relay and the preview worker, never by the app |
+| `OUTBOX_POLL_SECONDS` / `OUTBOX_BATCH_SIZE` | `1.0` / `100` | The relay looks at an empty outbox every second; it sends up to 100 events per transaction |
+| `PREVIEW_WORKER_TIMEOUT_SECONDS` | `15.0` | The worker's time per preview (nobody waits, so more than the user-facing 3 s) |
+| `PREVIEW_WORKER_PREFETCH` | `10` | Messages one worker handles at once |
+| `PREVIEW_JOB_MAX_ATTEMPTS` / `PREVIEW_JOB_RETRY_SECONDS` | `5` / `10.0` | Preview Service down: retry every 10 s, 5 tries in all; then `failed` + dead-letter queue |
 | `PREVIEW_DISCOVERY` | `static` (Compose: `consul`) | `static`: use `PREVIEW_SERVICE_URL`. `consul`: ask Consul for healthy instances and pick one at random. See [ADR 0006](docs/adr/0006-service-discovery-with-consul.md) |
 | `PREVIEW_SERVICE_URL` | empty (Compose: `http://preview:8001`) | Where the Preview Service listens; required for `static`, the fallback for `consul` (used while Consul cannot be reached) |
 | `CONSUL_URL` | empty (Compose: `http://consul:8500`) | Consul's HTTP API; required for `PREVIEW_DISCOVERY=consul` |
@@ -149,15 +154,24 @@ flowchart LR
         jaeger["jaeger<br/>(profile tracing)"]
         preview["preview (Module 9)<br/>FastAPI on port 8001<br/>reads title, description, favicon"]
         consul["consul (Module 9)<br/>service discovery<br/>UI on 8500 (dev only)"]
+        relay["outbox-relay (Module 9)<br/>outbox table → RabbitMQ<br/>every 1 s, SKIP LOCKED"]
+        rabbit[("rabbitmq (Module 9)<br/>preview.requests<br/>+ retry + dead queues")]
+        pworker["preview-worker (Module 9)<br/>fills previews in"]
     end
     web(["Public websites"])
 
     client -->|HTTP| gateway
     gateway -->|"everything except /metrics<br/>and /api/v1/preview"| app
     client -.->|"dev only: port 8000 directly"| app
-    app -->|"POST /api/v1/preview<br/>on create, 3 s budget, X-Request-ID"| preview
+    app -->|"async: URL + event<br/>in ONE transaction"| db
+    relay -->|"read + delete events"| db
+    relay -->|"publish (confirmed)"| rabbit
+    rabbit -->|"preview.requested"| pworker
+    pworker -->|"POST /api/v1/preview<br/>retries, breakers, Consul"| preview
+    pworker -->|"UPDATE ... WHERE pending"| db
+    app -.->|"sync mode only: POST /api/v1/preview, 3 s"| preview
     preview -->|"registers itself,<br/>Consul checks /health"| consul
-    app -->|"healthy preview instances?<br/>(cached 10 s)"| consul
+    pworker -->|"healthy preview instances?<br/>(cached 10 s)"| consul
     client -.->|"try it: 127.0.0.1:8001/docs (dev only)"| preview
     preview -->|"GET page (SSRF-checked)"| web
     app -->|step 1: look up short code| cache
@@ -192,6 +206,12 @@ flowchart LR
   the URL is created anyway (`201`, `preview_status: failed`). The app does not wait for it at
   startup either (no `depends_on`). Short hiccups are retried (ADR 0004); while it keeps failing,
   a circuit breaker skips it at once (`preview_status: skipped`, ADR 0005).
+- **Async previews** (`PREVIEW_MODE=async`, the Compose default, ADR 0009): creating a URL saves
+  the URL **and** a `preview.requested` event in one transaction (the outbox) and answers at once
+  with `preview_status: pending`. **outbox-relay** publishes the events to **rabbitmq** and deletes
+  them; **preview-worker** asks the Preview Service and stores `ok` or `failed`. A Preview Service
+  outage only delays previews: the message waits in a retry queue (10 s, 5 tries), then lands in
+  `preview.requests.dead`. RabbitMQ UI (dev): http://localhost:15672 (guest / guest).
 - **consul** is the phone book of services (ADR 0006). Each Preview Service instance registers
   itself with a `/health` check; the app asks for the healthy ones and picks one at random.
   Try two instances: `docker compose up -d --scale preview=2`, then open http://localhost:8500.
