@@ -6,6 +6,7 @@ Importing this package registers every model on Base.metadata, which Alembic
 
 from app.models.click import Click
 from app.models.idempotency_key import IdempotencyKey
+from app.models.outbox_event import OutboxEvent
 from app.models.refresh_token import RefreshToken
 from app.models.revoked_access_token import RevokedAccessToken
 from app.models.tag import Tag, url_tags
@@ -16,6 +17,7 @@ __all__ = [
     "URL",
     "Click",
     "IdempotencyKey",
+    "OutboxEvent",
     "RefreshToken",
     "RevokedAccessToken",
     "Tag",
