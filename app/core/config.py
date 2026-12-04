@@ -125,8 +125,10 @@ class Settings(BaseSettings):
     geoip_database_path: str = ""
     # ---------- URL Preview Service (Module 9) ----------
     # "off": no previews. "sync": POST /api/v1/urls/ asks the Preview Service before
-    # answering (at most preview_timeout_seconds). "async" comes in Phase 9.
-    preview_mode: Literal["off", "sync"] = "off"
+    # answering (at most preview_timeout_seconds). "async": the URL is answered at once
+    # with preview_status "pending"; an event in the outbox, RabbitMQ and the preview
+    # worker fill the preview in the background (Module 9, Phase 9b)
+    preview_mode: Literal["off", "sync", "async"] = "off"
     # How the Preview Service is found: "static" = PREVIEW_SERVICE_URL; "consul" = ask
     # Consul for healthy instances (PREVIEW_SERVICE_URL is then only the fallback)
     preview_discovery: Literal["static", "consul"] = "static"
@@ -155,6 +157,22 @@ class Settings(BaseSettings):
     preview_breaker_failures: int = Field(default=5, ge=1, le=100)
     preview_breaker_window_seconds: float = Field(default=60, gt=0, le=3600)
     preview_breaker_open_seconds: float = Field(default=30, gt=0, le=3600)
+    # ---------- messaging (RabbitMQ, Module 9 Phase 9b) ----------
+    # RabbitMQ for PREVIEW_MODE=async, e.g. amqp://user:password@rabbitmq:5672/
+    # Used by the outbox relay and the preview worker (the app itself never connects)
+    rabbitmq_url: SecretStr = SecretStr("")
+    # The relay: seconds between looks at an empty outbox, and events per transaction
+    outbox_poll_seconds: float = Field(default=1.0, gt=0, le=60)
+    outbox_batch_size: int = Field(default=100, ge=1, le=1000)
+    # The worker: nobody waits for it, so a preview may take the Preview Service's
+    # whole 10 s (and a bit), not the user-facing preview_timeout_seconds
+    preview_worker_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
+    # Messages handled at once per worker (RabbitMQ prefetch)
+    preview_worker_prefetch: int = Field(default=10, ge=1, le=100)
+    # A message whose Preview Service is down waits retry_seconds in the retry queue,
+    # then comes back; after max_attempts it is marked failed and dead-lettered
+    preview_job_max_attempts: int = Field(default=5, ge=1, le=20)
+    preview_job_retry_seconds: float = Field(default=10.0, gt=0, le=3600)
     # ---------- production sizing (see app/core/capacity.py for the math) ----------
     # Gunicorn worker processes. Empty = 2 x CPU cores + 1. The standard name
     # (Uvicorn and most hosting platforms read WEB_CONCURRENCY too).
@@ -330,6 +348,8 @@ class Settings(BaseSettings):
         """
         if self.preview_mode == "off":
             return self
+        if self.preview_mode == "async" and not self.rabbitmq_url.get_secret_value():
+            raise ValueError("PREVIEW_MODE=async needs RABBITMQ_URL (e.g. amqp://rabbitmq:5672/)")
         if self.preview_discovery == "consul" and not self.consul_url:
             raise ValueError("PREVIEW_DISCOVERY=consul needs CONSUL_URL (e.g. http://consul:8500)")
         if self.preview_discovery == "static" and not self.preview_service_url:

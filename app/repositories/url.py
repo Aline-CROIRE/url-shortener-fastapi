@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, joinedload, selectinload
 
 from app.models import URL, Tag
+from app.models.url import PreviewStatus
 
 MAX_LIMIT = 100
 MAX_POPULAR_LIMIT = 100
@@ -305,6 +306,7 @@ class URLRepository:
         description: str | None = None,
         favicon: str | None = None,
         fetched_at: datetime | None = None,
+        only_if_pending: bool = False,
     ) -> Update:
         """Store a preview: UPDATE urls SET title = COALESCE(title, :new), ...
 
@@ -313,18 +315,19 @@ class URLRepository:
 
         updated_at keeps its value: the system filled the preview, the owner
         changed nothing. A statement (like the click count above), so the async
-        API and a future worker can run the same SQL.
+        API and the preview worker run the same SQL.
+
+        only_if_pending=True (the worker): only a URL still waiting for its preview is
+        updated. A message delivered twice then changes nothing the second time.
         """
-        return (
-            update(URL)
-            .where(URL.id == url_id)
-            .values(
-                title=func.coalesce(URL.title, title),
-                description=func.coalesce(URL.description, description),
-                favicon=func.coalesce(URL.favicon, favicon),
-                preview_status=status,
-                preview_fetched_at=fetched_at,
-                updated_at=URL.updated_at,
-            )
-            .execution_options(synchronize_session=False)
-        )
+        statement = update(URL).where(URL.id == url_id)
+        if only_if_pending:
+            statement = statement.where(URL.preview_status == PreviewStatus.PENDING)
+        return statement.values(
+            title=func.coalesce(URL.title, title),
+            description=func.coalesce(URL.description, description),
+            favicon=func.coalesce(URL.favicon, favicon),
+            preview_status=status,
+            preview_fetched_at=fetched_at,
+            updated_at=URL.updated_at,
+        ).execution_options(synchronize_session=False)

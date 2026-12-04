@@ -13,9 +13,7 @@ from slowapi.errors import RateLimitExceeded
 from app.api.router import router
 from app.api.routes import health, metrics, redirect
 from app.cache import NullRedirectCache, RedirectCache, RedisRedirectCache
-from app.clients.discovery import ConsulLocator, ServiceLocator, StaticLocator
-from app.clients.preview_breaker import CircuitBreakingPreviewClient
-from app.clients.preview_client import HttpPreviewClient, RetryPolicy
+from app.clients.factory import build_preview_client, build_preview_http
 from app.core.config import Settings, get_settings
 from app.core.error_handlers import register_exception_handlers
 from app.core.logging import setup_logging
@@ -29,19 +27,10 @@ from app.core.middleware import (
 from app.core.rate_limit import limiter, rate_limit_exceeded_handler
 from app.core.tracing import instrument_api, instrument_engines, setup_tracing
 from app.db.database import create_engine, create_read_engine, create_session_factory
-from app.resilience.circuit_breaker import (
-    BreakerPolicy,
-    BreakerStore,
-    MemoryBreakerStore,
-    RedisBreakerStore,
-)
 from app.worker.tasks import track_click_task
 from app.worker.tracker import CeleryClickTracker
 
 logger = logging.getLogger(__name__)
-
-# Seconds to OPEN a connection to the Preview Service (inside our own network)
-PREVIEW_CONNECT_TIMEOUT_SECONDS = 1.0
 
 OPENAPI_TAGS = [
     {"name": "Auth", "description": "Register, log in and refresh JWT tokens."},
@@ -103,39 +92,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # connections to the Preview Service are reused. None when PREVIEW_MODE=off.
         preview_http: httpx.AsyncClient | None = None
         app.state.preview_client = None
+        # sync only: in async mode the API just writes an outbox event, and the preview
+        # worker (its own process) calls the Preview Service
         if settings.preview_mode == "sync":
-            # trust_env=False: an internal call must never go through an HTTP proxy.
-            # A short CONNECT timeout: on our own network a live service accepts in
-            # milliseconds, so "no connection after 1 s" means it is down
-            preview_http = httpx.AsyncClient(
-                timeout=httpx.Timeout(
-                    settings.preview_timeout_seconds, connect=PREVIEW_CONNECT_TIMEOUT_SECONDS
-                ),
-                trust_env=False,
-            )
-            # Where is the Preview Service? Consul (healthy instances) or a fixed address
-            locator: ServiceLocator = StaticLocator(settings.preview_service_url)
-            if settings.preview_discovery == "consul":
-                locator = ConsulLocator(
-                    preview_http,
-                    settings.consul_url,
-                    settings.preview_consul_service,
-                    token=settings.consul_token.get_secret_value(),
-                    cache_seconds=settings.preview_discovery_cache_seconds,
-                    fallback_url=settings.preview_service_url,
-                )
-            http_client = HttpPreviewClient(
+            preview_http = build_preview_http(settings, settings.preview_timeout_seconds)
+            app.state.preview_client = build_preview_client(
+                settings,
                 preview_http,
-                locator,
-                settings.preview_timeout_seconds,
-                retry=RetryPolicy.from_settings(settings),
-            )
-            # Circuit breakers in Redis, shared by every worker (memory without Redis)
-            breaker_store: BreakerStore = (
-                RedisBreakerStore(redis_client) if redis_client else MemoryBreakerStore()
-            )
-            app.state.preview_client = CircuitBreakingPreviewClient(
-                http_client, breaker_store, BreakerPolicy.from_settings(settings)
+                redis_client,
+                timeout_seconds=settings.preview_timeout_seconds,
             )
 
         yield  # the app handles requests here

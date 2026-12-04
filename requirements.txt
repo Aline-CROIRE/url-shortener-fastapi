@@ -85,6 +85,16 @@ httpcore==1.0.9
 # Retries with exponential backoff + jitter for those calls (Module 9, Phase 5)
 tenacity==9.2.1
 
+# RabbitMQ (Module 9, Phase 9b): the outbox relay and the preview worker. aio-pika is
+# the asyncio client; aiormq speaks the AMQP protocol, pamqp encodes its frames;
+# yarl, multidict and propcache parse the amqp:// address
+aio-pika==10.2.3
+aiormq==7.2.6
+pamqp==6.0.0
+yarl==1.25.1
+multidict==7.2.1
+propcache==0.5.4
+
 # Metrics: Prometheus client (GET /metrics), multiprocess mode under Gunicorn
 prometheus-client==0.26.0
 

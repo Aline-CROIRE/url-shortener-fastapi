@@ -136,6 +136,7 @@ def get_url_service(
         cache=cache,
         own_hosts=settings.own_host_names,
         previews=previews,
+        queue_previews=settings.preview_mode == "async",
     )
 
 

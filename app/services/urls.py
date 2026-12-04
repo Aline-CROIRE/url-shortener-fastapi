@@ -23,14 +23,18 @@ from app.core.exceptions import (
     ShortCodeGenerationError,
     UrlNotFoundError,
 )
+from app.core.logging import request_id_var
 from app.db.errors import unique_violation_constraint
+from app.messaging.events import PREVIEW_REQUESTED, PreviewRequested
 from app.models import URL, User, UserTier
+from app.models.url import PreviewStatus
 from app.repositories import (
     IdempotencyKeyRepository,
     TagRepository,
     URLRepository,
     UserRepository,
 )
+from app.repositories.outbox import OutboxRepository
 from app.repositories.url import URLFilters, URLSort, utc_now
 from app.schemas.url import URLCreate, URLUpdate
 from app.services.idempotency import IDEMPOTENCY_KEY_TTL, request_fingerprint
@@ -70,6 +74,7 @@ class URLService:
         own_hosts: frozenset[str] = frozenset(),
         previews: PreviewClient | None = None,
         idempotency: IdempotencyKeyRepository | None = None,
+        queue_previews: bool = False,
     ) -> None:
         """Keep the session, repositories and cache (no cache -> a cache that stores nothing)."""
         # own_hosts: every host name of this shortener (BASE_URL's host + OWN_HOSTS,
@@ -84,6 +89,10 @@ class URLService:
         self._previews = previews
         # Same session = same transaction as the URL it protects
         self._idempotency = idempotency or IdempotencyKeyRepository(session)
+        # PREVIEW_MODE=async: write a preview.requested event to the outbox instead
+        # of calling the Preview Service while the user waits
+        self._queue_previews = queue_previews
+        self._outbox = OutboxRepository(session)
 
     def _refuse_own_links(self, original_url: str) -> None:
         """Refuse an original URL that points back to this shortener.
@@ -204,10 +213,14 @@ class URLService:
                         expires_at=data.expires_at,
                         owner=owner,
                         tags=await self._tags.get_or_create_many(data.tags),
+                        # async: the worker will fill it in; the user sees "pending" now
+                        preview_status=PreviewStatus.PENDING if self._queue_previews else None,
                     )
                     await self._urls.add(url)  # INSERT url + url_tags rows
                     if idempotency_key is not None:  # same transaction: both or neither
                         await self._idempotency.add(owner_id, idempotency_key, fingerprint, url.id)
+                    if self._queue_previews:  # the outbox: saved exactly when the URL is
+                        await self._outbox.add(PREVIEW_REQUESTED, self._preview_job(url))
             except IntegrityError as exc:  # the block already ROLLED BACK
                 if unique_violation_constraint(exc) not in SHORT_CODE_CONSTRAINTS:
                     raise
@@ -219,6 +232,14 @@ class URLService:
             await self._attach_preview(url)
             return url, False
         raise ShortCodeGenerationError()
+
+    @staticmethod
+    def _preview_job(url: URL) -> dict[str, Any]:
+        """Build the preview.requested event body for this URL (with the trace id)."""
+        job = PreviewRequested(
+            url_id=url.id, original_url=url.original_url, request_id=request_id_var.get()
+        )
+        return job.model_dump()
 
     async def _earlier_result(self, owner_id: int, key: str, fingerprint: str) -> URL | None:
         """Return the URL this key already created, or None if the key is new (or expired).
