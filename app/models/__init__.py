@@ -12,6 +12,7 @@ from app.models.refresh_token import RefreshToken
 from app.models.revoked_access_token import RevokedAccessToken
 from app.models.tag import Tag, url_tags
 from app.models.url import URL
+from app.models.url_event import UrlEvent
 from app.models.user import User, UserTier
 
 __all__ = [
@@ -25,6 +26,7 @@ __all__ = [
     "Tag",
     "UrlClickTotal",
     "UrlDailyClicks",
+    "UrlEvent",
     "User",
     "UserTier",
     "url_tags",
