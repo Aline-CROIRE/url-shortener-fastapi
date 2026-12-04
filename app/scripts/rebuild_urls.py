@@ -57,10 +57,8 @@ async def repair(session: AsyncSession, url: URL, state: UrlState) -> None:
     if state.description is not None:
         url.description = state.description
     url.tags = await TagRepository(session).get_or_create_many(state.tags)
-    if state.deleted and url.deleted_at is None:
-        url.deleted_at = func.now()
-    elif not state.deleted:
-        url.deleted_at = None
+    if state.deleted != (url.deleted_at is not None):  # the history decides
+        url.deleted_at = func.now() if state.deleted else None
 
 
 def imported_event(url: URL) -> dict[str, Any]:

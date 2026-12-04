@@ -416,6 +416,32 @@ async def test_small_batches_check_every_url_exactly_once(
     assert one_by_one.checked == all_at_once.checked >= 3
 
 
+@pytest.mark.anyio
+async def test_repair_restores_an_owners_title_and_a_deletion(
+    sessions: Callable[[], AsyncSession],
+) -> None:
+    url_id = await a_url_with_history(sessions, "rb00004")
+    async with sessions() as session, session.begin():
+        events = UrlEventRepository(session)
+        await events.append(url_id, URL_UPDATED, {"title": "Mine", "description": "Notes"}, None)
+        await events.append(url_id, URL_DELETED, {}, None)
+        # ...but the row says otherwise (changed without events)
+        await session.execute(
+            text("UPDATE urls SET title = 'Other', description = 'X' WHERE id = :id"),
+            {"id": url_id},
+        )
+
+    await rebuild(sessions, apply=True)
+
+    url = await load(sessions, url_id)
+    assert (url.title, url.description) == ("Mine", "Notes")
+    assert url.deleted_at is not None  # the history says it was deleted
+
+
+def test_an_event_shows_its_url_version_and_type() -> None:
+    assert repr(event(2, URL_UPDATED, {})) == "<UrlEvent url_id=1 v2 url.updated>"
+
+
 def test_an_empty_report_prints_no_advice(capsys: pytest.CaptureFixture[str]) -> None:
     print_report(Report(checked=3, matching=3), apply=False)
 
