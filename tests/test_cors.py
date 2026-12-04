@@ -102,6 +102,8 @@ def test_preflight_from_an_allowed_origin_gets_permission(cors_client: TestClien
     allowed_headers = response.headers["access-control-allow-headers"].lower()
     assert "authorization" in allowed_headers
     assert "content-type" in allowed_headers
+    # Phase 9: a browser may send Idempotency-Key when it creates a URL
+    assert "idempotency-key" in allowed_headers
     # The browser may remember the answer for 10 minutes (fewer preflights)
     assert response.headers["access-control-max-age"] == "600"
     # Bearer tokens travel in a header, not in cookies: no credentials needed
@@ -149,6 +151,7 @@ def test_allowed_origin_can_read_the_response_and_the_request_id(cors_client: Te
     exposed = response.headers["access-control-expose-headers"].lower()
     assert "x-request-id" in exposed
     assert "retry-after" in exposed
+    assert "idempotent-replayed" in exposed  # "this is the earlier answer"
     # Caches must keep one answer per Origin
     assert "origin" in response.headers["vary"].lower()
 
