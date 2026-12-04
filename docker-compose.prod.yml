@@ -16,6 +16,9 @@ x-app-environment: &app-environment
   # Tracing: your OTLP collector (Jaeger, Tempo, ...). Empty = off
   OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
   OTEL_TRACES_SAMPLER_RATIO: ${OTEL_TRACES_SAMPLER_RATIO:-0.1}  # keep 10% of traces
+  # Click events -> Kafka -> analytics read model (Module 9, Phase 10)
+  ANALYTICS_EVENTS: ${ANALYTICS_EVENTS:-true}
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
 
 # URL previews (Module 9), shared by the app, the outbox relay and the preview worker.
 # async: answer at once ("pending"), the worker fills the preview in. No depends_on on
@@ -173,6 +176,70 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Event log for click events. No "ports"; its data on a volume. A real cluster
+  # has 3 brokers and a replication factor of 3
+  kafka:
+    image: apache/kafka:4.1.1
+    environment:
+      KAFKA_NODE_ID: 1
+      # KRaft: this one node is both broker and controller (no ZooKeeper)
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # One node = one copy of everything
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Topics (url.clicks, url.clicks.dead) are made on first use, 3 partitions each
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      start_period: 30s
+      retries: 5
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    restart: unless-stopped
+
+  # Click events: outbox -> Kafka topic url.clicks (polling, SKIP LOCKED, click.* only)
+  kafka-relay:
+    build: .
+    command: python -m app.messaging.kafka
+    # No HTTP port: Docker restarts it if it crashes; Kafka keeps its place (offsets)
+    healthcheck:
+      disable: true
+    environment:
+      <<: [*app-environment, *preview-environment]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # CQRS read side: url.clicks -> url_click_totals + url_daily_clicks
+  analytics-consumer:
+    build: .
+    command: python -m app.messaging.analytics_consumer
+    # No HTTP port: Docker restarts it if it crashes; Kafka keeps its place (offsets)
+    healthcheck:
+      disable: true
+    environment:
+      <<: [*app-environment, *preview-environment]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
   # API gateway: the ONE public entry (port 8000, where the app used to be).
   # Healthcheck built into its image
   gateway:
@@ -231,3 +298,4 @@ volumes:
   postgres-data:
   consul-data:
   rabbitmq-data:
+  kafka-data:
