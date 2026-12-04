@@ -479,3 +479,73 @@ using its notebook (or the one address it knows by heart).
 6. Why ask the locator again on every retry?
 7. Why does the Preview Service register in the background instead of before it starts?
 8. Consul hides a sick instance; the circuit breaker stops calls. What is the difference?
+
+## Phase 8: Our own API gateway (R11)
+
+**Goal.** One public door in front of everything, which keeps internal endpoints
+internal and tells the app who the client really is.
+
+**Story.** The reception desk of an office building. Every visitor enters through
+ONE door. The receptionist gives each visit a ticket number (`X-Request-ID`), writes
+the visitor's real name on the slip (`X-Forwarded-For`) and throws away any name
+badge the visitor made themselves, refuses parcels that are too big (413), and never
+lets anyone into the server room (`/metrics`) or the staff-only lab
+(`/api/v1/preview`). The offices behind the desk have no street door of their own.
+
+**Decision (Aline):** `/api/v1/preview` is internal only: the gateway never routes it.
+
+**What a proxy must get right**
+
+| Rule | Why |
+|---|---|
+| Drop hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`, `Upgrade`, `Proxy-Authorization`, and any header named in `Connection`) | They describe ONE connection, not the journey (RFC 9110) |
+| Don't follow redirects | A short link's `302` is the answer the client wants |
+| Pass raw bytes | A gzip answer must stay gzip with its `Content-Encoding` |
+| Keep repeated headers | Two `Set-Cookie` headers must stay two |
+| Replace `X-Forwarded-For` | A client could send `1.2.3.4` and dodge per-IP rate limits |
+| Check the REAL path | `/api/../metrics` becomes `/metrics`; `/api/%2e%2e/metrics` might too on another server |
+| Count body bytes as they arrive | `Content-Length` can be missing (chunked) or lie |
+
+**Trusting the forwarded address, safely.** The app trusts `X-Forwarded-For` only
+from private Docker addresses (`FORWARDED_ALLOW_IPS=10.0.0.0/8,172.16.0.0/12,
+192.168.0.0/16`). That is safe ONLY because in production the app has no public port:
+a test checks that the gateway is the only public service. The gateway itself trusts
+no proxy headers (`--no-proxy-headers`): it is the edge.
+
+**What changed**
+
+| File | Change |
+|---|---|
+| `gateway/` (new) | `config.py` (`GATEWAY_*`), `proxy.py` (`ReverseProxy`, internal paths, header rules, body limit), `request_log.py` (request id + JSON logs), `main.py` (`/gateway/health` + catch-all route, `--factory`), Dockerfile (non-root), requirements |
+| `docker-compose.yml` | `gateway` on 8080 (dev, live reload); app trusts private ranges |
+| `docker-compose.prod.yml` | `gateway` on public port 8000; the app has NO public port anymore |
+| `pyproject.toml`, `requirements-dev.txt`, `ci.yml` | Tests, coverage, mypy, ruff, pip-audit include the gateway |
+| `docs/adr/0007-api-gateway.md` | The decision and its limits |
+| Tests | `gateway/tests/` (40), `tests/test_gateway_compose.py` |
+
+**Key ideas for the review**
+
+- **API gateway / single entry point / edge:** one place for cross-cutting rules (ids, limits, what is public).
+- **Reverse proxy:** clients talk to the gateway; the gateway talks to the services.
+- **Defense in depth:** the SSRF guard protects `/preview`, AND the gateway never lets the public reach it.
+- **Trust boundary:** headers from the internet are untrusted; the gateway is where they are cleaned.
+
+**Tradeoffs**
+
+| Choice | Gain | Cost |
+|---|---|---|
+| Hand-built gateway | We understand every rule | Less battle-tested than nginx/Traefik |
+| Whole answers in memory | Simple | Not for large downloads (would need streaming) |
+| CORS, auth, rate limits stay in the app | One place each | The gateway can't reject bad tokens early |
+| App trusts private ranges | No fixed IPs needed | Only safe while the app has no public port (tested) |
+
+**Questions for the learning session**
+
+1. What does an API gateway do that the app alone can't?
+2. Why is `/api/v1/preview` not routed, even though it has its own SSRF guard?
+3. What are hop-by-hop headers, and why are they dropped?
+4. Why does the gateway REPLACE `X-Forwarded-For` instead of adding to it?
+5. Why may the app trust `X-Forwarded-For` from private addresses, and what would make that unsafe?
+6. How could `/api/%2e%2e/metrics` reach `/metrics`, and how does the gateway stop it?
+7. Why must the gateway not follow redirects?
+8. Why count the body bytes instead of trusting `Content-Length`?

@@ -136,6 +136,7 @@ flowchart LR
     client(["Client<br/>browser, curl, Swagger UI"])
 
     subgraph compose["docker compose"]
+        gateway["gateway (Module 9)<br/>the one public entry<br/>dev 8080, production 8000"]
         app["app (API)<br/>FastAPI on port 8000<br/>Gunicorn + Uvicorn workers in production"]
         cache[("Redis DB 0<br/>redirect cache<br/>+ rate-limit counters")]
         broker[("Redis DB 1<br/>Celery broker<br/>(job queue)")]
@@ -151,7 +152,9 @@ flowchart LR
     end
     web(["Public websites"])
 
-    client -->|HTTP| app
+    client -->|HTTP| gateway
+    gateway -->|"everything except /metrics<br/>and /api/v1/preview"| app
+    client -.->|"dev only: port 8000 directly"| app
     app -->|"POST /api/v1/preview<br/>on create, 3 s budget, X-Request-ID"| preview
     preview -->|"registers itself,<br/>Consul checks /health"| consul
     app -->|"healthy preview instances?<br/>(cached 10 s)"| consul
@@ -173,6 +176,11 @@ flowchart LR
     worker -.->|spans over OTLP| jaeger
 ```
 
+- **gateway** ([gateway/](gateway/), ADR 0007) is the one public entry: in production only it has
+  a public port (8000), and it passes every request on to the app. It gives each request its
+  `X-Request-ID`, replaces any `X-Forwarded-For` the client sent with the real address, refuses
+  bodies over 64 KiB, and never lets `/metrics` or `/api/v1/preview` out to the internet.
+  In dev: http://localhost:8080 (the app is still on 8000 for debugging).
 - **migrate** runs the database migrations first; the app and the worker start only after it succeeded.
 - **preview** ([preview_service/](preview_service/)) is a separate FastAPI app: `POST /api/v1/preview`
   with `{"url": "..."}` returns the page's title, description and favicon. It owns no data and
