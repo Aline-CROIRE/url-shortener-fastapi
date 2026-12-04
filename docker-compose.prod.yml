@@ -20,17 +20,17 @@ x-app-environment: &app-environment
 services:
   app:
     build: .
-    ports:
-      - "8000:8000"
+    # No "ports": the public reaches the app ONLY through the gateway below
     environment:
       <<: *app-environment
       # Gunicorn workers (empty = 2 x CPU cores + 1). Gunicorn refuses to start if
       # WEB_CONCURRENCY x (DB_POOL_SIZE + DB_MAX_OVERFLOW) + Celery does not fit in
       # PostgreSQL's max_connections (app/core/capacity.py)
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-4}
-      # Behind a reverse proxy: its IP, so Gunicorn trusts X-Forwarded-For from it
-      # (and ONLY from it) and the rate limits count real client addresses
-      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      # Behind the gateway: trust X-Forwarded-For only from private (Docker network)
+      # addresses. Safe because the app has no public port: only containers on this
+      # network can reach it, and the gateway sets the header itself
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       # URL previews (no depends_on: the shortener works while preview is down)
       PREVIEW_MODE: ${PREVIEW_MODE:-sync}
       # Healthy instances from Consul; the fixed address is only the fallback
@@ -113,6 +113,16 @@ services:
     environment:
       PREVIEW_CONSUL_URL: http://consul:8500
       PREVIEW_CONSUL_TOKEN: ${CONSUL_TOKEN:-}
+    restart: unless-stopped
+
+  # API gateway: the ONE public entry (port 8000, where the app used to be).
+  # Healthcheck built into its image
+  gateway:
+    build: ./gateway
+    ports:
+      - "8000:8080"
+    environment:
+      GATEWAY_UPSTREAM_URL: http://app:8000
     restart: unless-stopped
 
   # Service discovery. One server node that keeps its data on a volume (dev mode

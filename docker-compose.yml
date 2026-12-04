@@ -32,6 +32,9 @@ services:
       DATABASE_REPLICA_URL: ${DATABASE_REPLICA_URL:-}
       # Windows/macOS do not send file-change events into containers; poll instead
       WATCHFILES_FORCE_POLLING: "true"
+      # Trust X-Forwarded-For only from private (Docker network) addresses, i.e. the
+      # gateway, so rate limits see the real client IP behind it
+      FORWARDED_ALLOW_IPS: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
       # New URLs get a preview from the Preview Service (at most 3 s, then "failed").
       # No depends_on: the shortener must start and work even when preview is down.
       PREVIEW_MODE: ${PREVIEW_MODE:-sync}
@@ -210,6 +213,30 @@ services:
         - python
         - -c
         - "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=4)"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # API gateway (Module 9): the ONE public entry. Passes requests on to the app,
+  # keeps /api/v1/preview and /metrics internal. In dev the app stays on 8000 too.
+  gateway:
+    build: ./gateway
+    command: >-
+      uvicorn gateway.main:create_app --factory --host 0.0.0.0 --port 8080
+      --reload --no-access-log --no-proxy-headers
+    ports:
+      - "8080:8080"
+    environment:
+      GATEWAY_UPSTREAM_URL: http://app:8000
+      WATCHFILES_FORCE_POLLING: "true"
+    volumes:
+      - ./gateway:/srv/gateway # your code, live inside the container
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8080/gateway/health', timeout=4)"
       interval: 10s
       timeout: 5s
       retries: 3

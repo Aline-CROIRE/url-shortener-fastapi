@@ -2,6 +2,8 @@
 -r requirements.txt
 # The Preview Service's own packages, so one environment runs every test
 -r preview_service/requirements.txt
+# The gateway's own packages (Module 9, Phase 8)
+-r gateway/requirements.txt
 
 # Testing
 pytest==9.1.1

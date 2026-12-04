@@ -1,0 +1,7 @@
+# Keep the image small: no tests, caches or local files
+tests/
+__pycache__/
+*.pyc
+.env
+Dockerfile
+.dockerignore

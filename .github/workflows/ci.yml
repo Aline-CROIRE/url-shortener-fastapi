@@ -29,7 +29,7 @@ jobs:
       - name: Check pinned packages for known vulnerabilities
         run: >-
           pip-audit -r requirements.txt -r requirements-dev.txt
-          -r preview_service/requirements.txt
+          -r preview_service/requirements.txt -r gateway/requirements.txt
           --no-deps --disable-pip --progress-spinner off
 
   checks:
@@ -70,6 +70,7 @@ jobs:
             requirements.txt
             requirements-dev.txt
             preview_service/requirements.txt
+            gateway/requirements.txt
 
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
