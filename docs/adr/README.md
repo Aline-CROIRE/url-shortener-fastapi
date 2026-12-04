@@ -16,6 +16,7 @@ and the old one's status becomes "Superseded by ADR-XXXX".
 | [0007](0007-api-gateway.md) | Our own FastAPI gateway as the one public entry; `/api/v1/preview` and `/metrics` stay internal | Accepted |
 | [0008](0008-idempotency-keys.md) | `Idempotency-Key` on URL creation: key stored in the same transaction as the URL, replay returns the URL, 24 h | Accepted |
 | [0009](0009-async-previews-outbox-rabbitmq.md) | Async previews: transactional outbox, polling relay (SKIP LOCKED), RabbitMQ with retry and dead-letter queues, an idempotent worker | Accepted |
+| [0010](0010-kafka-cqrs-analytics-read-model.md) | Click events through the outbox to Kafka; a consumer group builds a CQRS read model for daily analytics | Accepted |
 
 ## Template
 

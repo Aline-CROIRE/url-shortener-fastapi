@@ -113,6 +113,8 @@ Settings are read from environment variables (or `.env`); see [.env.example](.en
 | `PREVIEW_WORKER_TIMEOUT_SECONDS` | `15.0` | The worker's time per preview (nobody waits, so more than the user-facing 3 s) |
 | `PREVIEW_WORKER_PREFETCH` | `10` | Messages one worker handles at once |
 | `PREVIEW_JOB_MAX_ATTEMPTS` / `PREVIEW_JOB_RETRY_SECONDS` | `5` / `10.0` | Preview Service down: retry every 10 s, 5 tries in all; then `failed` + dead-letter queue |
+| `ANALYTICS_EVENTS` | `false` (Compose: `true`) | Each saved click also writes a `click.recorded` event; Kafka carries it to the analytics read model ([ADR 0010](docs/adr/0010-kafka-cqrs-analytics-read-model.md)) |
+| `KAFKA_BOOTSTRAP_SERVERS` / `KAFKA_CLICKS_TOPIC` | empty (Compose: `kafka:9092`) / `url.clicks` | Kafka brokers and the click topic; required when `ANALYTICS_EVENTS=true` |
 | `PREVIEW_DISCOVERY` | `static` (Compose: `consul`) | `static`: use `PREVIEW_SERVICE_URL`. `consul`: ask Consul for healthy instances and pick one at random. See [ADR 0006](docs/adr/0006-service-discovery-with-consul.md) |
 | `PREVIEW_SERVICE_URL` | empty (Compose: `http://preview:8001`) | Where the Preview Service listens; required for `static`, the fallback for `consul` (used while Consul cannot be reached) |
 | `CONSUL_URL` | empty (Compose: `http://consul:8500`) | Consul's HTTP API; required for `PREVIEW_DISCOVERY=consul` |
@@ -157,6 +159,9 @@ flowchart LR
         relay["outbox-relay (Module 9)<br/>outbox table → RabbitMQ<br/>every 1 s, SKIP LOCKED"]
         rabbit[("rabbitmq (Module 9)<br/>preview.requests<br/>+ retry + dead queues")]
         pworker["preview-worker (Module 9)<br/>fills previews in"]
+        krelay["kafka-relay (Module 9)<br/>click events → Kafka"]
+        kafka[("kafka (Module 9)<br/>topic url.clicks<br/>KRaft, keyed by URL")]
+        aconsumer["analytics-consumer (Module 9)<br/>builds the read model"]
     end
     web(["Public websites"])
 
@@ -170,6 +175,11 @@ flowchart LR
     pworker -->|"POST /api/v1/preview<br/>retries, breakers, Consul"| preview
     pworker -->|"UPDATE ... WHERE pending"| db
     app -.->|"sync mode only: POST /api/v1/preview, 3 s"| preview
+    worker -->|"click + click.recorded event<br/>in ONE transaction"| db
+    krelay -->|"click.* events"| db
+    krelay -->|"publish (acks=all)"| kafka
+    kafka -->|"group analytics-read-model"| aconsumer
+    aconsumer -->|"url_click_totals,<br/>url_daily_clicks"| db
     preview -->|"registers itself,<br/>Consul checks /health"| consul
     pworker -->|"healthy preview instances?<br/>(cached 10 s)"| consul
     client -.->|"try it: 127.0.0.1:8001/docs (dev only)"| preview
@@ -212,6 +222,12 @@ flowchart LR
   them; **preview-worker** asks the Preview Service and stores `ok` or `failed`. A Preview Service
   outage only delays previews: the message waits in a retry queue (10 s, 5 tries), then lands in
   `preview.requests.dead`. RabbitMQ UI (dev): http://localhost:15672 (guest / guest).
+- **Click events + CQRS read model** (`ANALYTICS_EVENTS=true`, ADR 0010): the Celery worker saves a
+  click **and** a `click.recorded` event in one transaction. **kafka-relay** publishes `click.*`
+  events to the Kafka topic `url.clicks` (keyed by URL, so one URL's clicks stay in order);
+  **analytics-consumer** (group `analytics-read-model`) counts each event once into
+  `url_click_totals` and `url_daily_clicks`. `GET /api/v1/analytics/{code}/daily/` reads only
+  those tables: fast at any size, a moment behind the clicks (eventual consistency).
 - **consul** is the phone book of services (ADR 0006). Each Preview Service instance registers
   itself with a `/health` check; the app asks for the healthy ones and picks one at random.
   Try two instances: `docker compose up -d --scale preview=2`, then open http://localhost:8500.
@@ -356,6 +372,7 @@ erDiagram
 | `PUT` | `/api/v1/urls/{short_code}/` | Update a URL | Owner or Admin |
 | `DELETE` | `/api/v1/urls/{short_code}/` | Soft-delete a URL | Owner or Admin |
 | `GET` | `/api/v1/analytics/{short_code}/` | Click analytics | Premium or Admin; own URLs (Admin: any) |
+| `GET` | `/api/v1/analytics/{short_code}/daily/` | Clicks per day from the CQRS read model (fast, may be a moment behind) | Premium or Admin; own URLs (Admin: any) |
 | `GET` | `/{short_code}/` | Redirect (302) | Anyone |
 | `GET` | `/health` | Readiness: PostgreSQL (`SELECT 1`) and Redis (`PING`); `200` or `503` | Anyone |
 | `GET` | `/health/ready` | Same check as `/health` (for load balancers) | Anyone |

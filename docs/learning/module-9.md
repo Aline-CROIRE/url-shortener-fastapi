@@ -693,3 +693,65 @@ served (status no longer "pending") and does nothing.
 6. How does the retry queue make a message come back after 10 seconds?
 7. Why must the relay delete an event only after RabbitMQ confirmed it? What bug did a test find?
 8. RabbitMQ is down for 5 minutes. What happens to new URLs, to their previews, and to the outbox?
+
+## Phase 10: Kafka and a CQRS read model (R11)
+
+**Goal.** Daily click analytics read from tables kept ready by a consumer, instead
+of counting the clicks table on every request.
+
+**Story.** A shop's till roll (Kafka) records every sale, in order, and is kept. The
+cashier (the write side) only adds lines to it. The manager's whiteboard (the read
+model: "sales today", "total") is updated by an assistant (the consumer) who reads
+the roll line by line and remembers which line they reached (the offset). If the
+whiteboard is wiped, the assistant re-reads the roll from the start. A line read twice
+is noticed (the receipt number is in the "already counted" list) and not counted again.
+
+**RabbitMQ vs Kafka (why both)**
+
+| | RabbitMQ (Phase 9b) | Kafka (Phase 10) |
+|---|---|---|
+| A message is… | a JOB for one worker | an EVENT in a log |
+| After it's handled | deleted | kept (days), readable again |
+| Readers | competing workers | any number of consumer groups, each with its own position |
+| We use it for | "make a preview" | "a click happened" → read models |
+
+**The flow**
+
+1. Redirect → Celery task: INSERT click + `click_count + 1` + outbox `click.recorded` (ONE transaction).
+2. `kafka-relay`: claims `click.*` outbox rows (`SKIP LOCKED`), publishes to `url.clicks` (key = url_id, `acks=all`), deletes them.
+3. `analytics-consumer` (group `analytics-read-model`): per event, ONE transaction: `processed_events` insert (duplicate → stop), upsert `url_click_totals` and `url_daily_clicks`; THEN commit the offset.
+4. `GET /api/v1/analytics/{code}/daily/` → two primary-key lookups.
+
+**What changed**
+
+| File | Change |
+|---|---|
+| `app/messaging/events.py` | `click.recorded` (`ClickRecorded`), which events go to RabbitMQ / Kafka |
+| `app/services/clicks.py`, `app/worker/tasks.py` | `click_statements(publish_event=…)` adds the outbox row |
+| `app/repositories/outbox.py`, `app/messaging/outbox_relay.py` | Relays claim only their own event types |
+| `app/messaging/kafka.py` | `KafkaPublisher`, `new_producer` (acks=all, idempotent), the Kafka relay process |
+| `app/models/analytics_read_model.py` + migration `3534a3ec598d` | `url_click_totals`, `url_daily_clicks`, `processed_events` |
+| `app/repositories/analytics_read_model.py` | `apply_click()` (idempotent upserts), reads |
+| `app/messaging/analytics_consumer.py` | `ClickProjection`, `handle_record`, `consume`, the consumer process (dead-letter topic `url.clicks.dead`) |
+| `app/services/analytics.py`, `app/api/routes/analytics.py`, `app/schemas/analytics.py` | `GET /api/v1/analytics/{code}/daily/` |
+| Compose, CI, `requirements.txt` | `kafka` (KRaft), `kafka-relay`, `analytics-consumer`; CI runs Kafka; `aiokafka` 0.15.0 |
+
+**Key ideas for the review**
+
+- **CQRS:** separate models for writing (normalised: urls, clicks) and reading (shaped for one screen).
+- **Eventual consistency:** the read side lags a little; the write side is the truth.
+- **Event log + offsets + consumer groups:** Kafka remembers per group how far it read; commit AFTER the work = at least once.
+- **Partition key:** same key → same partition → in order (one URL's clicks).
+- **Inbox (processed events):** makes an at-least-once consumer count exactly once.
+- **Replay:** reset a group's offsets to rebuild a read model (within the topic's retention).
+
+**Questions for the learning session**
+
+1. What is CQRS? Which part of our code is the "command" side and which the "query" side?
+2. Why Kafka for clicks when we already have RabbitMQ for previews?
+3. What is an offset, and why do we commit it only AFTER updating the read model?
+4. A click event is delivered twice. Walk through what the consumer does the second time.
+5. Why is the message key the url_id?
+6. What is eventual consistency? Show it with `/analytics/{code}/` vs `/analytics/{code}/daily/`.
+7. Why does the click event carry no IP address or user agent?
+8. How would you rebuild the read model from scratch?
