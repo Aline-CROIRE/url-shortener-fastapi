@@ -2,8 +2,11 @@
 
 from datetime import datetime, time, timedelta
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.exceptions import ForbiddenError, UrlNotFoundError
 from app.repositories import ClickRepository, URLRepository
+from app.repositories.analytics_read_model import read_days, read_totals
 from app.repositories.url import utc_now
 from app.schemas.analytics import (
     CityCount,
@@ -11,6 +14,7 @@ from app.schemas.analytics import (
     DailyCount,
     ReferrerCount,
     URLAnalytics,
+    URLDailyClicks,
 )
 
 
@@ -31,10 +35,55 @@ class AnalyticsService:
     Read only, so no transaction is opened.
     """
 
-    def __init__(self, urls: URLRepository, clicks: ClickRepository) -> None:
-        """Keep the repositories the service reads from."""
+    def __init__(
+        self, urls: URLRepository, clicks: ClickRepository, session: AsyncSession | None = None
+    ) -> None:
+        """Keep the repositories the service reads from (session: the read model's)."""
         self._urls = urls
         self._clicks = clicks
+        self._session = session
+
+    async def _owned_url_id(self, short_code: str, actor_id: int, is_admin: bool) -> int:
+        """Return the URL's id if the caller may see it.
+
+        Raises:
+            UrlNotFoundError: If the URL does not exist or is deleted.
+            ForbiddenError: If it is someone else's and the caller is not an Admin.
+        """
+        found = await self._urls.id_and_owner_id(short_code)
+        if found is None:  # unknown or deleted
+            raise UrlNotFoundError(short_code)
+        url_id, owner_id = found
+        if owner_id != actor_id and not is_admin:
+            raise ForbiddenError()
+        return url_id
+
+    async def daily_from_read_model(
+        self,
+        short_code: str,
+        actor_id: int,
+        days: int,
+        now: datetime | None = None,
+        *,
+        is_admin: bool = False,
+    ) -> URLDailyClicks:
+        """Return clicks per day from the CQRS read model (two primary-key lookups).
+
+        Same access rules as for_url. No COUNT over the clicks table: the analytics
+        consumer has already counted.
+        """
+        if self._session is None:  # pragma: no cover - always given by the dependency
+            raise RuntimeError("AnalyticsService needs a session for the read model")
+        url_id = await self._owned_url_id(short_code, actor_id, is_admin)
+        since = window_start(now or utc_now(), days).date()
+        totals = await read_totals(self._session, url_id)
+        rows = await read_days(self._session, url_id, since)
+        return URLDailyClicks(
+            short_code=short_code,
+            total_clicks=totals.total_clicks if totals else 0,
+            last_clicked_at=totals.last_clicked_at if totals else None,
+            days=[DailyCount.model_validate(row) for row in rows],
+        )
 
     async def for_url(
         self,
@@ -61,13 +110,7 @@ class AnalyticsService:
             UrlNotFoundError: If the URL does not exist or is deleted.
             ForbiddenError: If it is someone else's and the caller is not an Admin.
         """
-        found = await self._urls.id_and_owner_id(short_code)
-        if found is None:  # unknown or deleted
-            raise UrlNotFoundError(short_code)
-        url_id, owner_id = found
-        if owner_id != actor_id and not is_admin:
-            raise ForbiddenError()
-
+        url_id = await self._owned_url_id(short_code, actor_id, is_admin)
         now = now or utc_now()
         clicks = self._clicks
         summary = await clicks.fetch_one_row(ClickRepository.summary(url_id))

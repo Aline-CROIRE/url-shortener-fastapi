@@ -62,7 +62,7 @@ strict_equality = true
 
 [[tool.mypy.overrides]]
 # These packages ship no type hints: their objects are treated as "Any"
-module = ["asyncpg.*", "celery.*", "kombu.*"]
+module = ["asyncpg.*", "celery.*", "kombu.*", "aiokafka.*"]
 ignore_missing_imports = true
 
 # ---------------------------------------------------------------- pytest

@@ -22,18 +22,22 @@ class OutboxRepository:
         await self._session.flush()
 
     @staticmethod
-    def claim_statement(batch_size: int) -> Select[tuple[OutboxEvent]]:
+    def claim_statement(
+        batch_size: int, event_types: Sequence[str] | None = None
+    ) -> Select[tuple[OutboxEvent]]:
         """SELECT the oldest waiting events, locking them; skip rows others have locked.
 
         FOR UPDATE: these rows are ours until our transaction ends.
         SKIP LOCKED: rows another relay is publishing right now are skipped, not
         waited for, so two relays share the work and never send an event twice.
+        event_types: only these (the RabbitMQ relay takes preview.*, the Kafka relay
+        click.*); None = all.
         """
+        statement = select(OutboxEvent)
+        if event_types is not None:
+            statement = statement.where(OutboxEvent.event_type.in_(event_types))
         return (
-            select(OutboxEvent)
-            .order_by(OutboxEvent.id)
-            .limit(batch_size)
-            .with_for_update(skip_locked=True)
+            statement.order_by(OutboxEvent.id).limit(batch_size).with_for_update(skip_locked=True)
         )
 
     @staticmethod

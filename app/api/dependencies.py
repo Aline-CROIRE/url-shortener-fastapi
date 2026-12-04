@@ -153,10 +153,12 @@ def get_url_read_service(db: ReadDbSession, urls: ReadURLRepoDep) -> URLService:
 URLReadServiceDep = Annotated[URLService, Depends(get_url_read_service)]
 
 
-def get_analytics_service(urls: ReadURLRepoDep, clicks: ReadClickRepoDep) -> AnalyticsService:
+def get_analytics_service(
+    db: ReadDbSession, urls: ReadURLRepoDep, clicks: ReadClickRepoDep
+) -> AnalyticsService:
     """Build the analytics service (read-only side)."""
     # READ side: analytics are only counting; a fraction of a second behind is fine
-    return AnalyticsService(urls=urls, clicks=clicks)
+    return AnalyticsService(urls=urls, clicks=clicks, session=db)
 
 
 AnalyticsServiceDep = Annotated[AnalyticsService, Depends(get_analytics_service)]

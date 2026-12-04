@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 
+from app.core.config import get_settings
 from app.db.errors import is_foreign_key_violation
 from app.repositories.idempotency import IdempotencyKeyRepository
 from app.repositories.url import URLRepository
@@ -57,7 +58,11 @@ def track_click_task(
         # sessionmaker.begin(): BEGIN, then COMMIT at the end, or ROLLBACK on any
         # error, so a retry never finds a half-saved click
         with get_session_factory().begin() as session:
-            for statement in click_statements(event, location.country, location.city):
+            # ANALYTICS_EVENTS: also a click.recorded outbox event, in the SAME transaction
+            publish = get_settings().analytics_events
+            for statement in click_statements(
+                event, location.country, location.city, publish_event=publish
+            ):
                 session.execute(statement)
     except IntegrityError as exc:
         if not is_foreign_key_violation(exc):

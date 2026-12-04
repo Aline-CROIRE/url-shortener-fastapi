@@ -12,7 +12,8 @@ from typing import Protocol
 
 from sqlalchemy import Insert, Update, insert
 
-from app.models import Click
+from app.messaging.events import CLICK_RECORDED, ClickRecorded
+from app.models import Click, OutboxEvent
 from app.repositories.url import URLRepository
 
 # What a ClickEvent looks like on its way through the queue: only ids and strings
@@ -71,12 +72,18 @@ class ClickEvent:
 
 
 def click_statements(
-    event: ClickEvent, country: str | None = None, city: str | None = None
-) -> tuple[Insert, Update]:
-    """Return the two writes of one click; run them in ONE transaction (all or nothing).
+    event: ClickEvent,
+    country: str | None = None,
+    city: str | None = None,
+    *,
+    publish_event: bool = False,
+) -> tuple[Insert | Update, ...]:
+    """Return the writes of one click; run them in ONE transaction (all or nothing).
 
     1. INSERT a row into clicks (the visitor's book), with the location if known
     2. UPDATE urls SET click_count = click_count + 1 (computed by Postgres)
+    3. publish_event=True (ANALYTICS_EVENTS): INSERT a click.recorded event into the
+       outbox, so the analytics read model hears about the click (Phase 10)
     """
     values: dict[str, object] = {
         "url_id": event.url_id,
@@ -88,10 +95,15 @@ def click_statements(
     }
     if event.clicked_at is not None:
         values["clicked_at"] = event.clicked_at  # else the column's default: now()
-    return (
+    writes: tuple[Insert | Update, ...] = (
         insert(Click).values(**values),
         URLRepository.increment_click_count_statement(event.url_id),
     )
+    if not publish_event:
+        return writes
+    clicked_at = event.clicked_at or datetime.now(UTC)
+    payload = ClickRecorded.at(event.url_id, clicked_at, country).model_dump(mode="json")
+    return (*writes, insert(OutboxEvent).values(event_type=CLICK_RECORDED, payload=payload))
 
 
 class ClickTracker(Protocol):

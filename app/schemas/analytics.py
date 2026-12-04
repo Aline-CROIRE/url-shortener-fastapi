@@ -32,6 +32,20 @@ class DailyCount(ORMModel):
     clicks: int
 
 
+class URLDailyClicks(ORMModel):
+    """GET /api/v1/analytics/{short_code}/daily/: read from the CQRS read model.
+
+    Built by the analytics consumer from click events (Kafka), so it can be a moment
+    behind the clicks table (eventual consistency). Days without clicks are left out.
+    """
+
+    short_code: str
+    total_clicks: int
+    last_clicked_at: datetime | None
+    days: list[DailyCount]
+    source: str = "read_model"
+
+
 class ReferrerCount(ORMModel):
     """The number of clicks that came from one referrer (the page that linked here)."""
 

@@ -88,6 +88,8 @@ tenacity==9.2.1
 # RabbitMQ (Module 9, Phase 9b): the outbox relay and the preview worker. aio-pika is
 # the asyncio client; aiormq speaks the AMQP protocol, pamqp encodes its frames;
 # yarl, multidict and propcache parse the amqp:// address
+# Kafka (Module 9, Phase 10): click events to the analytics read model (asyncio client)
+aiokafka==0.15.0
 aio-pika==10.2.3
 aiormq==7.2.6
 pamqp==6.0.0

@@ -17,7 +17,7 @@ be more, so it goes again at once.
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,15 +40,21 @@ class EventPublisher(Protocol):
 
 
 async def relay_once(
-    session_factory: SessionFactory, publisher: EventPublisher, batch_size: int
+    session_factory: SessionFactory,
+    publisher: EventPublisher,
+    batch_size: int,
+    event_types: Sequence[str] | None = None,
 ) -> int:
-    """Publish up to batch_size waiting events, oldest first. Returns how many.
+    """Publish up to batch_size waiting events (of these types), oldest first.
+
+    Returns how many were published.
 
     Raises:
         Exception: Whatever the publisher raised; nothing was deleted then.
     """
+    claim = OutboxRepository.claim_statement(batch_size, event_types)
     async with session_factory() as session, session.begin():
-        events = list(await session.scalars(OutboxRepository.claim_statement(batch_size)))
+        events = list(await session.scalars(claim))
         for event in events:
             await publisher.publish(event)  # one failure -> rollback, all stay
         if events:
@@ -64,13 +70,14 @@ async def run_relay(
     *,
     batch_size: int,
     poll_seconds: float,
+    event_types: Sequence[str] | None = None,
     sleep: Sleep = asyncio.sleep,
-    once: Callable[[SessionFactory, EventPublisher, int], Awaitable[int]] = relay_once,
+    once: Callable[..., Awaitable[int]] = relay_once,
 ) -> None:
     """Relay forever. A failed round is logged and tried again; it never stops the loop."""
     while True:
         try:
-            sent = await once(session_factory, publisher, batch_size)
+            sent = await once(session_factory, publisher, batch_size, event_types)
         except Exception:
             logger.exception("Outbox relay round failed; trying again")
             sent = 0
@@ -85,6 +92,7 @@ async def main() -> None:  # pragma: no cover - the process entry point, run in 
     from app.core.config import get_settings
     from app.core.logging import setup_logging
     from app.db.database import create_engine, create_session_factory
+    from app.messaging.events import RABBITMQ_EVENTS
     from app.messaging.rabbit import (
         RabbitPublisher,
         Topology,
@@ -109,6 +117,7 @@ async def main() -> None:  # pragma: no cover - the process entry point, run in 
             RabbitPublisher(exchange),
             batch_size=settings.outbox_batch_size,
             poll_seconds=settings.outbox_poll_seconds,
+            event_types=RABBITMQ_EVENTS,  # click events are the Kafka relay's
         )
 
 

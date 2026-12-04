@@ -173,6 +173,14 @@ class Settings(BaseSettings):
     # then comes back; after max_attempts it is marked failed and dead-lettered
     preview_job_max_attempts: int = Field(default=5, ge=1, le=20)
     preview_job_retry_seconds: float = Field(default=10.0, gt=0, le=3600)
+    # ---------- click events + analytics read model (Kafka, Module 9 Phase 10) ----------
+    # True: every saved click also writes a click.recorded event to the outbox (same
+    # transaction); the Kafka relay publishes it and the analytics consumer builds the
+    # read model behind GET /api/v1/analytics/{code}/daily
+    analytics_events: bool = False
+    # Kafka brokers, comma-separated, e.g. kafka:9092 (needed for analytics_events)
+    kafka_bootstrap_servers: str = ""
+    kafka_clicks_topic: str = "url.clicks"
     # ---------- production sizing (see app/core/capacity.py for the math) ----------
     # Gunicorn worker processes. Empty = 2 x CPU cores + 1. The standard name
     # (Uvicorn and most hosting platforms read WEB_CONCURRENCY too).
@@ -356,6 +364,19 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"PREVIEW_MODE={self.preview_mode} needs PREVIEW_SERVICE_URL "
                 "(e.g. http://preview:8001)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_kafka_for_analytics_events(self) -> "Settings":
+        """Refuse click events with no Kafka to send them to (the outbox would only grow).
+
+        Raises:
+            ValueError: If ANALYTICS_EVENTS is true and KAFKA_BOOTSTRAP_SERVERS is empty.
+        """
+        if self.analytics_events and not self.kafka_bootstrap_servers:
+            raise ValueError(
+                "ANALYTICS_EVENTS=true needs KAFKA_BOOTSTRAP_SERVERS (e.g. kafka:9092)"
             )
         return self
 
