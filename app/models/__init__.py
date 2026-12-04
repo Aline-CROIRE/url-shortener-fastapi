@@ -4,6 +4,7 @@ Importing this package registers every model on Base.metadata, which Alembic
 (alembic/env.py) needs to see all tables. Add each new model here.
 """
 
+from app.models.analytics_read_model import ProcessedEvent, UrlClickTotal, UrlDailyClicks
 from app.models.click import Click
 from app.models.idempotency_key import IdempotencyKey
 from app.models.outbox_event import OutboxEvent
@@ -18,9 +19,12 @@ __all__ = [
     "Click",
     "IdempotencyKey",
     "OutboxEvent",
+    "ProcessedEvent",
     "RefreshToken",
     "RevokedAccessToken",
     "Tag",
+    "UrlClickTotal",
+    "UrlDailyClicks",
     "User",
     "UserTier",
     "url_tags",
